@@ -30,6 +30,13 @@ Needs Python 3.10+, Claude Desktop's local data, `git` for diffs, `gh` for pull 
    permission mode are for a person.
 6. `git push`, `git pr-create` and `changes discard` need `--yes`. Ask the user first.
 7. Exit codes: 0 ok, 1 error, 2 usage / confirmation needed, 3 not automatable, 4 human only, 5 timeout.
+8. UI commands refuse to send keys when permission is missing (`ui_permission_missing`), when Claude
+   Desktop is not frontmost (`app_not_frontmost`), or when the pointer is in a screen corner
+   (`ui_failsafe`). `chat send` also checks that the exact prompt was recorded and fails with
+   `prompt_not_delivered` otherwise; read `error.details.recorded_instead` and tell the user. Do not
+   blindly retry a failed send: look at the session first. Other UI commands return `"verified": null`.
+9. In `approvals list`, only `pending` entries with `state: awaiting_approval` are waiting on a person.
+   `unresolved` entries belong to sessions that are archived or not running.
 
 ## Common workflows
 

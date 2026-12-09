@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f)
 ![JSON](https://img.shields.io/badge/output---json%20everywhere-2ea44f)
-![Tests](https://img.shields.io/badge/tests-124%20passed%20on%20macOS-2ea44f)
+![Tests](https://img.shields.io/badge/tests-139%20passed%20on%20macOS-2ea44f)
 [![CI](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml)
 ![Status](https://img.shields.io/badge/status-early%20release-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -197,6 +197,22 @@ Full list with one line per command: [SKILL.md](skills/cli-anything-claude-deskt
 
 ---
 
+## What the CLI checks before pressing keys
+
+Commands tagged `[UI automation]` stop with a clear error, and send nothing, when:
+
+| Check | Error code |
+|---|---|
+| macOS has not granted Accessibility permission to the program running the command | `ui_permission_missing` |
+| Claude Desktop is not the frontmost app (macOS) | `app_not_frontmost` |
+| The mouse pointer is in a screen corner (the input library's emergency stop) | `ui_failsafe` |
+
+`chat send` goes further: after sending, it waits for the **exact** prompt to appear in that session's transcript. If something else was recorded, it fails with `prompt_not_delivered` and shows what was recorded instead. With `--wait`, a missing reply is exit code 5, never a success.
+
+Other key-press commands return `"verified": null`: the keys were sent, but the CLI cannot confirm the effect from files.
+
+---
+
 ## Output and exit codes
 
 Add `--json` anywhere in the command.
@@ -345,7 +361,7 @@ python -m pytest -m "not real_app and not real_display and not needs_clipboard" 
 CLI_ANYTHING_FORCE_INSTALLED=1 python -m pytest -v -s                             # full local run
 ```
 
-Latest result on macOS: **124 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
+Latest result on macOS: **139 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
 
 Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claude_desktop/tests/TEST.md).
 
@@ -353,7 +369,7 @@ Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claud
 
 ## Known limits
 
-- **UI-automation commands are not live-tested.** The 27 commands that press keys (send prompt, stop, side chat, new session, pane toggles) were only checked in dry-run mode.
+- **UI-automation commands are not proven live.** An independent review of v1.0.0 ([REVIEW.md](REVIEW.md)) found that on macOS `Cmd+V` could arrive as a plain `v`. v1.1.0 changes how keys are sent on macOS and adds safety checks (see [What the CLI checks before pressing keys](#what-the-cli-checks-before-pressing-keys)), but the new key path has not yet been re-run against the live window. Only `chat send` confirms its own result; for every other key-press command, confirm the effect with a read command.
 - **35 actions cannot be scripted** (retry, edit, rewind, fork, rename, archive, delete, attach and others). Their commands fail with a clear message.
 - **Windows and Linux are untested on real machines.** Their file paths come from documentation.
 - **The "unread" mark is not available**, and "needs input" is inferred, so it can lag by a few seconds.

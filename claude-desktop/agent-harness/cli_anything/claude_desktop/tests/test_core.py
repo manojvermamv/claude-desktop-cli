@@ -441,7 +441,10 @@ class FakeBackend:
         self.name, self.display_name, self.ui_permission_note = base.name, base.display_name, ""
     def translate_combo(self, c): return self.base.translate_combo(c)
     def require_app(self): self.calls.append(("require_app",))
+    granted, front = True, True
     def ui_unsupported_reason(self): return None
+    def ui_permission_status(self): return {"granted": self.granted, "detail": "fake"}
+    def frontmost_is_claude(self): return self.front
     def send_keys(self, combo): self.calls.append(("keys", combo))
     def paste_text(self, text): self.calls.append(("paste", text))
     def open_url(self, url): self.calls.append(("url", url))
@@ -692,3 +695,181 @@ def test_diff_outside_a_repo_is_a_clear_error(tmp_path):
     with pytest.raises(CliError) as err:
         gitops.changed_files(tmp_path, "uncommitted")
     assert err.value.code == "not_a_git_repo"
+
+
+# ------------------------------------------------- fixes from the v1.0.0 review
+import sys
+import time
+import types
+
+from cli_anything.claude_desktop import claude_desktop_cli as cli_mod
+from cli_anything.claude_desktop.plat import base as plat_base
+
+
+def _fake_backend(monkeypatch, **attrs):
+    fb = FakeBackend(make_backend("macos"))
+    for k, v in attrs.items():
+        setattr(fb, k, v)
+    monkeypatch.setattr(ui, "get_backend", lambda: fb)
+    monkeypatch.setattr(ui.time, "sleep", lambda s: None)
+    return fb
+
+
+class TestUISafety:
+    def test_missing_permission_sends_nothing(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch, granted=False)
+        with pytest.raises(CliError) as err:
+            ui.perform("chat send", ui.open_session_steps(S1) + [("paste", "hi"), ui.shortcut("send")])
+        assert err.value.code == "ui_permission_missing"
+        assert not [c for c in fb.calls if c[0] in ("keys", "paste", "url")]
+
+    def test_other_app_in_front_sends_no_keys(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch, front=False)
+        with pytest.raises(CliError) as err:
+            ui.perform("chat send", ui.open_session_steps(S1) + [("paste", "hi"), ui.shortcut("send")])
+        assert err.value.code == "app_not_frontmost"
+        assert not [c for c in fb.calls if c[0] in ("keys", "paste")]
+
+    def test_result_reports_checks_and_is_not_marked_verified(self, fake_env, monkeypatch):
+        _fake_backend(monkeypatch)
+        out = ui.perform("sessions new", [("focus",), ui.shortcut("new-session")])
+        assert out["executed"] is True and out["verified"] is None
+        assert out["checks"] == {"input_permission": True, "claude_was_frontmost": True}
+
+    def test_failsafe_becomes_a_coded_error(self, monkeypatch):
+        class FailSafeException(Exception):
+            pass
+
+        class Gui:
+            def hotkey(self, *keys):
+                raise FailSafeException("corner")
+
+        b = make_backend("linux")
+        monkeypatch.setattr(type(b), "_pyautogui", lambda self: Gui())
+        with pytest.raises(CliError) as err:
+            b.send_keys("ctrl+v")
+        assert err.value.code == "ui_failsafe" and "corner" in err.value.message
+
+    def test_macos_sends_modifier_as_event_flags(self, monkeypatch):
+        """cmd+v must be one 'v' key event carrying the Command flag, not two separate key presses."""
+        posted = []
+        quartz = types.SimpleNamespace(
+            kCGEventFlagMaskCommand=1 << 20, kCGEventFlagMaskShift=1 << 17, kCGEventFlagMaskAlternate=1 << 19,
+            kCGEventFlagMaskControl=1 << 18, kCGEventSourceStateHIDSystemState=1, kCGHIDEventTap=0,
+            CGEventSourceCreate=lambda state: "src",
+            CGEventCreateKeyboardEvent=lambda src, code, down: {"code": code, "down": down, "flags": 0},
+            CGEventSetFlags=lambda ev, flags: ev.__setitem__("flags", flags),
+            CGEventPost=lambda tap, ev: posted.append(dict(ev)))
+        osx = types.ModuleType("pyautogui._pyautogui_osx")
+        osx.keyboardMapping = {"v": 9, "enter": 36, "d": 2}
+        pkg = types.ModuleType("pyautogui")
+        pkg._pyautogui_osx = osx
+        monkeypatch.setitem(sys.modules, "Quartz", quartz)
+        monkeypatch.setitem(sys.modules, "pyautogui", pkg)
+        monkeypatch.setitem(sys.modules, "pyautogui._pyautogui_osx", osx)
+        b = make_backend("macos")
+        checked = []
+        monkeypatch.setattr(type(b), "_pyautogui", lambda self: types.SimpleNamespace(failSafeCheck=lambda: checked.append(1)))
+        monkeypatch.setattr("cli_anything.claude_desktop.plat.macos.time.sleep", lambda s: None)
+        b.send_keys("cmd+v")
+        assert posted == [{"code": 9, "down": True, "flags": 1 << 20}, {"code": 9, "down": False, "flags": 1 << 20}]
+        assert checked == [1]
+        posted.clear()
+        b.send_keys("cmd+shift+d")
+        assert posted[0] == {"code": 2, "down": True, "flags": (1 << 20) | (1 << 17)}
+        posted.clear()
+        b.send_keys("enter")
+        assert posted[0] == {"code": 36, "down": True, "flags": 0}
+        with pytest.raises(CliError) as err:
+            b.send_keys("cmd+nosuchkey")
+        assert err.value.code == "unknown_key"
+
+
+def _append(session_id, *records):
+    path = store.session_transcripts(store.find_record(session_id))[-1]
+    with open(path, "a", encoding="utf-8") as fh:
+        for r in records:
+            fh.write("\n" + json.dumps(r) + "\n")
+
+
+def _user(text, uid):
+    return {"type": "user", "uuid": uid, "timestamp": "2026-01-02T10:00:00Z", "message": {"role": "user", "content": text}}
+
+
+def _assistant(text, uid):
+    return {"type": "assistant", "uuid": uid, "timestamp": "2026-01-02T10:00:05Z",
+            "message": {"id": "m-" + uid, "role": "assistant", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": text}]}}
+
+
+class TestSendVerification:
+    def _sent(self, monkeypatch, *records):
+        def fake_ui(action, steps, session_id="__current__"):
+            _append(S1, *records)
+            return {"action": action, "executed": True, "dry_run": False, "steps": [], "verified": None}
+        monkeypatch.setattr(cli_mod, "_ui", fake_ui)
+
+    def test_wrong_text_recorded_is_an_error(self, fake_env, monkeypatch):
+        """The review's live failure: cmd+v arrived as 'v' and the CLI reported success."""
+        self._sent(monkeypatch, _user("v", "u-wrong"), _assistant("That looks like a stray keystroke.", "a-wrong"))
+        code, out = run_json("chat", "send", "-s", S1, "Reply with CLI-PONG", "--wait", "1", "--verify-timeout", "0")
+        assert code == 1 and out["ok"] is False and out["error"]["code"] == "prompt_not_delivered"
+        assert out["error"]["details"]["recorded_instead"] == ["v"]
+
+    def test_nothing_recorded_is_an_error(self, fake_env, monkeypatch):
+        self._sent(monkeypatch)
+        code, out = run_json("chat", "send", "-s", S1, "hello there", "--verify-timeout", "0")
+        assert code == 1 and out["error"]["code"] == "prompt_not_delivered"
+
+    def test_exact_prompt_and_reply(self, fake_env, monkeypatch):
+        self._sent(monkeypatch, _user("Reply with CLI-PONG", "u-ok"), _assistant("CLI-PONG", "a-ok"))
+        code, out = run_json("chat", "send", "-s", S1, "Reply with CLI-PONG", "--wait", "1")
+        assert code == 0 and out["data"]["verified"] is True and out["data"]["delivered"] == "recorded"
+        assert out["data"]["reply"]["text"] == "CLI-PONG"
+
+    def test_timeout_is_exit_5_not_success(self, fake_env, monkeypatch):
+        self._sent(monkeypatch, _user("slow prompt", "u-slow"))
+        monkeypatch.setattr(store.time, "sleep", lambda s: None)
+        code, out = run_json("chat", "send", "-s", S1, "slow prompt", "--wait", "0.01")
+        assert code == 5 and out["error"]["code"] == "timeout" and out["error"]["details"]["delivered"] is True
+
+    def test_dry_run_is_unchanged(self, fake_env):
+        code, out = run_json("--dry-run", "chat", "send", "-s", S1, "hello")
+        assert code == 0 and out["data"]["executed"] is False
+
+
+class TestApprovalsScope:
+    def test_archived_session_call_is_unresolved_not_pending(self, fake_env):
+        _append(S3, _user("do it", "u3"), {
+            "type": "assistant", "uuid": "a3", "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"id": "m3", "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "t-old", "name": "Bash", "input": {"command": "make"}}]}})
+        code, out = run_json("approvals", "list", "-s", S3, "--min-wait", "0")
+        assert code == 0 and out["data"]["count"] == 0 and out["data"]["pending"] == []
+        assert [u["state"] for u in out["data"]["unresolved"]] == ["unresolved_session_not_live"]
+        assert run_json("approvals", "list", "--min-wait", "0")[1]["data"]["unresolved"] == []
+
+    def test_live_session_call_has_a_state(self, fake_env):
+        code, out = run_json("approvals", "list", "-s", S2)
+        assert out["data"]["count"] == 1 and out["data"]["pending"][0]["state"] == "awaiting_approval"
+
+
+class TestEnvelope:
+    def test_unexpected_exception_keeps_json_envelope(self, fake_env, monkeypatch):
+        def boom(*a, **k):
+            raise RuntimeError("kaboom")
+        monkeypatch.setattr(store, "list_sessions", boom)
+        code, out = run_json("sessions", "list")
+        assert code == 1 and out["ok"] is False and out["error"]["code"] == "unexpected_error"
+        assert "kaboom" in out["error"]["message"]
+
+    def test_doctor_reports_permission_separately(self, fake_env):
+        checks = {c["check"]: c for c in run_json("app", "doctor")[1]["data"]["checks"]}
+        assert {"ui_library", "ui_permission", "ui_automation"} <= set(checks)
+        assert "granted" in checks["ui_permission"]
+
+    def test_doctor_not_ready_without_permission(self, fake_env, monkeypatch):
+        b = get_backend()
+        monkeypatch.setattr(type(b), "ui_permission_status", lambda self: {"granted": False, "detail": "no"})
+        checks = {c["check"]: c for c in run_json("app", "doctor")[1]["data"]["checks"]}
+        assert checks["ui_permission"]["ok"] is False and checks["ui_automation"]["ok"] is False

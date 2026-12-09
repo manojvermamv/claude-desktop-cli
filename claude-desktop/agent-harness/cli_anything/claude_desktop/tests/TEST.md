@@ -262,3 +262,18 @@ Bugs this run found and fixed:
 3. `changes` with scope `all` compared against the merge base; the app compares the working tree with the base branch. Fixed (378 files on a real repository, same as the app's log).
 
 The app reported this session as `unread` where the CLI said `idle`: the unread mark is not in the files the CLI reads.
+
+### v1.1.0 (2026-12-09): fixes from the independent review
+
+An independent agent reviewed v1.0.0 on this machine with Accessibility permission and ran two UI commands live (`REVIEW.md` in the repository root). Both failed: `sessions new` had no effect and `chat send` delivered `v` instead of the prompt, while reporting success. All five findings were fixed in v1.1.0.
+
+| | Count |
+|---|---|
+| Collected | 141 |
+| Passed | 139 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+| CI subset | 128 passed |
+
+New tests (`TestUISafety`, `TestSendVerification`, `TestApprovalsScope`, `TestEnvelope`) cover: no keys without permission, no keys when another app is in front, fail-safe as a coded error, macOS key events carrying modifier flags, `prompt_not_delivered` when the wrong text is recorded (the exact failure from the review), timeout as exit 5, stale tool calls reported as unresolved, and the JSON envelope for unexpected exceptions.
+
+Not verified: the new macOS key path uses a mocked key layer in tests. It has not been re-run against the live Claude Desktop window.

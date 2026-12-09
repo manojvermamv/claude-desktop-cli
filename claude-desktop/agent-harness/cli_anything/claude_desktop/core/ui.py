@@ -64,7 +64,15 @@ def perform(action: str, steps: list[Step], *, dry_run: bool = False) -> dict:
         raise CliError("ui_unsupported",
                        f"'{action}' needs UI automation, which is not supported on {backend.display_name}: {reason}",
                        hint=backend.ui_permission_note, os_name=backend.name)
+    permission = backend.ui_permission_status() if needs_input else {"granted": None, "detail": "no input sent"}
+    if needs_input and permission.get("granted") is False:
+        raise CliError("ui_permission_missing",
+                       f"'{action}' cannot send keys on {backend.display_name}: {permission.get('detail')}. Nothing was sent.",
+                       hint=backend.ui_permission_note, os_name=backend.name)
+    frontmost = None
     for s in described:
+        if s["do"] in ("keys", "paste"):
+            frontmost = _require_frontmost(backend, action)
         if s["do"] == "keys":
             backend.send_keys(s["combo"])
         elif s["do"] == "paste":
@@ -76,5 +84,23 @@ def perform(action: str, steps: list[Step], *, dry_run: bool = False) -> dict:
         elif s["do"] == "wait":
             time.sleep(s["seconds"])
     result["executed"] = True
-    result["note"] = "Input was sent; confirm the effect with a read command (for example 'chat read' or 'sessions show')."
+    result["checks"] = {"input_permission": permission.get("granted"), "claude_was_frontmost": frontmost}
+    result["verified"] = None
+    result["note"] = ("Input was sent, but its effect is not confirmed by this command. "
+                      "Confirm it with a read command (for example 'chat read' or 'sessions show').")
     return result
+
+
+def _require_frontmost(backend, action: str) -> bool | None:
+    """Refuse to send keys into another app. None means this OS cannot tell."""
+    state = backend.frontmost_is_claude()
+    if state is False:
+        time.sleep(0.8)  # the app may still be coming forward
+        state = backend.frontmost_is_claude()
+    if state is False:
+        raise CliError("app_not_frontmost",
+                       f"'{action}' stopped: Claude Desktop is not the frontmost app, so keys would go elsewhere. "
+                       "No further input was sent.",
+                       hint="Bring Claude Desktop to the front (cli-anything-claude-desktop app focus) and retry.",
+                       os_name=backend.name)
+    return state

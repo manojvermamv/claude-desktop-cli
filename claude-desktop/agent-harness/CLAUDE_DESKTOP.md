@@ -176,7 +176,7 @@ Totals: 113 items found (74 from the checklist, 39 additional discoveries). auto
 
 ## Limitations
 
-1. **UI-automation commands were never run against the live window.** Claude is not allowed to control its own application window, so the 27 `[UI automation]` commands and `sessions switch` were verified only by dry-run and against a fake backend. They assume the prompt box has focus after a session is opened by deep link; that assumption is untested.
+1. **UI-automation commands are not proven against the live window.** An independent review of v1.0.0 (`REVIEW.md` in the repository root) ran `sessions new` and `chat send` live on macOS and both failed: `Cmd+N` had no effect and `Cmd+V` arrived as a plain `v`. v1.1.0 posts macOS keys with the modifier flags on the key event, checks Accessibility permission and the frontmost app before sending, and makes `chat send` verify the exact prompt in the transcript. These changes are covered by unit tests with a mocked key layer; the new key path has not been re-run live. The commands still assume the prompt box has focus after a session is opened by deep link.
 2. **Not automatable (35 commands)**: actions behind hover menus, native file dialogs, drags and modifier-clicks. They fail with exit code 3 and say where to click.
 3. **Human only (3 commands, plus picking a permission mode)**: by design.
 4. **`unread` status** is not on disk. `needs_input` is inferred (busy process + unanswered tool call for 8+ seconds in a manual permission mode) and can lag.

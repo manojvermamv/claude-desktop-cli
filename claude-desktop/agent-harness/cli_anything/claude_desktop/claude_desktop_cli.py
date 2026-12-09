@@ -108,7 +108,9 @@ def handle_error(command: str):
                 return fn(*args, **kwargs)
             except CliError as err:
                 fail(command, err)
-            except (OSError, ValueError, KeyError) as exc:
+            except (click.exceptions.Exit, click.exceptions.Abort, click.ClickException):
+                raise
+            except Exception as exc:  # never let a traceback replace the JSON envelope
                 fail(command, CliError("unexpected_error", f"{type(exc).__name__}: {exc}"))
         return wrapper
     return deco
@@ -317,10 +319,17 @@ def app_doctor():
               {"check": "gh", "ok": bool(shutil.which("gh")), "detail": shutil.which("gh") or "not on PATH (PR commands need it)"}]
     try:
         import pyautogui  # noqa: F401
-        ui_ok, ui_detail = b.ui_unsupported_reason() is None, b.ui_unsupported_reason() or "pyautogui importable"
+        lib_ok, lib_detail = b.ui_unsupported_reason() is None, b.ui_unsupported_reason() or "pyautogui importable"
     except Exception as exc:
-        ui_ok, ui_detail = False, f"pyautogui not usable ({type(exc).__name__}); pip install 'cli-anything-claude-desktop[ui]'"
-    checks.append({"check": "ui_automation", "ok": ui_ok, "detail": ui_detail})
+        lib_ok, lib_detail = False, f"pyautogui not usable ({type(exc).__name__}); pip install 'cli-anything-claude-desktop[ui]'"
+    perm = b.ui_permission_status()
+    checks.append({"check": "ui_library", "ok": lib_ok, "detail": lib_detail})
+    checks.append({"check": "ui_permission", "ok": perm.get("granted") is not False,
+                   "granted": perm.get("granted"), "detail": perm.get("detail")})
+    checks.append({"check": "ui_automation", "ok": lib_ok and perm.get("granted") is not False,
+                   "detail": "ready" if lib_ok and perm.get("granted") else
+                   ("ready as far as can be checked on this OS" if lib_ok and perm.get("granted") is None
+                    else "not ready: see ui_library and ui_permission")})
     copy_cmds, _ = b._clipboard_commands()
     clip = next((c[0] for c in copy_cmds if shutil.which(c[0])), None)
     checks.append({"check": "clipboard", "ok": bool(clip), "detail": clip or b.clipboard_hint()})
@@ -758,27 +767,102 @@ def _send_steps(text: str) -> list:
     return [("paste", text), ("wait", 0.2), ui.shortcut("send")]
 
 
+def _find_prompt(rec: dict, text: str, after: int) -> dict | None:
+    """The user message with exactly this text that was recorded after message index `after`."""
+    want = get_backend().normalize_newlines(text).strip()
+    for m in _conv(rec).messages:
+        if m["index"] > after and m["role"] == "user" and get_backend().normalize_newlines(m["text"]).strip() == want:
+            return m
+    return None
+
+
+def _queued(rec: dict, text: str) -> bool:
+    want = text.strip()
+    try:
+        return any(want and want in json.dumps(q, ensure_ascii=False) for q in (_conv(rec).queue().get("waiting") or []))
+    except (AttributeError, TypeError):
+        return False
+
+
+def _misdelivery(rec: dict, text: str, after: int) -> dict:
+    """What was recorded instead of the prompt, and whether another session received it."""
+    recorded = [m["text"][:200] for m in _conv(rec).messages if m["index"] > after and m["role"] == "user"]
+    elsewhere = []
+    want = text.strip()
+    for other in store.load_records():
+        if other["sessionId"] == rec["sessionId"]:
+            continue
+        paths = store.session_transcripts(other)
+        try:
+            if not paths or time.time() - paths[-1].stat().st_mtime > 120:
+                continue
+            users = [m for m in _conv(other).messages if m["role"] == "user"]
+        except OSError:
+            continue
+        if users and users[-1]["text"].strip() == want:
+            elsewhere.append(other["sessionId"])
+    return {"recorded_instead": recorded, "found_in_other_sessions": elsewhere}
+
+
 @cmd(chat, "send", session=True, tag=UI_TAG)
 @click.argument("text")
-@click.option("--wait", "wait_s", default=0.0, help="Then wait up to this many seconds for the reply.")
-def chat_send(text, wait_s):
-    """Send a prompt to a session. If Claude is busy the app queues it."""
+@click.option("--wait", "wait_s", default=0.0, help="Then wait up to this many seconds for the reply (exit 5 on timeout).")
+@click.option("--verify-timeout", default=20.0, show_default=True,
+              help="Seconds to wait for the exact prompt to appear in the session's transcript.")
+@click.option("--no-verify", is_flag=True, help="Do not check that the prompt was recorded.")
+def chat_send(text, wait_s, verify_timeout, no_verify):
+    """Send a prompt to a session, then confirm the exact text was recorded there.
+
+    Fails with 'prompt_not_delivered' when the transcript does not show the exact prompt.
+    If Claude is busy the app queues the prompt.
+    """
     if not text.strip():
         raise CliError("empty_prompt", "The prompt is empty.")
     rec = _rec()
     before = len(_conv(rec).messages)
     result = _ui("chat send", _send_steps(text))
-    if wait_s and result["executed"]:
+    if not result["executed"]:
+        return result
+    if no_verify:
+        if wait_s:
+            raise CliError("usage_error", "--wait needs verification; remove --no-verify.", exit_code=2)
+        return result
+    prompt = store.wait_for(lambda: _find_prompt(rec, text, before), verify_timeout, 1.0)
+    if prompt is None:
+        if _queued(rec, text):
+            result.update(verified=True, delivered="queued",
+                          note="Claude is busy; the app queued the prompt. It is not in the conversation yet.")
+            if wait_s:
+                prompt = store.wait_for(lambda: _find_prompt(rec, text, before), wait_s, 1.5)
+            if prompt is None:
+                if wait_s:
+                    raise CliError("timeout", f"The queued prompt did not start within {wait_s:.0f} seconds.", exit_code=5)
+                return result
+        else:
+            detail = _misdelivery(rec, text, before)
+            raise CliError(
+                "prompt_not_delivered",
+                f"Input was sent, but the exact prompt did not appear in session {rec['sessionId']} "
+                f"within {verify_timeout:.0f} seconds.",
+                hint="Look at the app before retrying: the keys may have gone to another field or session. "
+                     "See error.details for what was recorded.",
+                details=detail)
+    result.update(verified=True, delivered="recorded", prompt_index=prompt["index"],
+                  note="The exact prompt is in the session's transcript.")
+    if wait_s:
         def replied():
             conv = _conv(rec)
             last = conv.messages[-1] if conv.messages else None
             proc = store.live_processes().get(rec["sessionId"])
-            ok = (last and len(conv.messages) > before and last["role"] == "assistant" and last["text"]
+            ok = (last and last["index"] > prompt["index"] and last["role"] == "assistant" and last["text"]
                   and not conv.pending_tool_calls() and not (proc and proc.get("status") == "busy"))
             return last if ok else None
         last = store.wait_for(replied, wait_s, 1.5)
-        result["reply"] = transcript.public_message(last) if last else None
-        result["timed_out"] = last is None
+        if last is None:
+            raise CliError("timeout", f"The prompt was delivered, but no finished reply came within {wait_s:.0f} seconds.",
+                           hint="Check 'sessions status'; the session may be waiting for an approval.",
+                           exit_code=5, details={"delivered": True, "prompt_index": prompt["index"]})
+        result["reply"] = transcript.public_message(last)
     return result
 
 
@@ -896,12 +980,19 @@ def side_chat_list():
 def _pending(rec: dict) -> list[dict]:
     conv = _conv(rec)
     proc = store.live_processes().get(rec["sessionId"])
+    live = bool(proc) and not rec.get("isArchived")
     out = []
     for c in conv.pending_tool_calls():
         d = transcript.public_tool(c, full=True)
         d["session"] = rec["sessionId"]
         d["waiting_seconds"] = round(time.time() - store.session_transcripts(rec)[-1].stat().st_mtime, 1)
         d["process_status"] = proc.get("status") if proc else None
+        if not live:
+            d["state"] = "unresolved_session_not_live"  # abandoned or interrupted; nobody can approve it now
+        elif d["process_status"] == "waiting" or store.waiting_on_tool(rec):
+            d["state"] = "awaiting_approval"
+        else:
+            d["state"] = "running_or_unknown"
         out.append(d)
     return out
 
@@ -909,17 +1000,24 @@ def _pending(rec: dict) -> list[dict]:
 @cmd(approvals, "list", session=True)
 @click.option("--min-wait", default=5.0, show_default=True, help="Ignore tool calls younger than this many seconds.")
 def approvals_list(min_wait):
-    """Tool calls that have no result yet in live sessions - the ones likely waiting on you."""
+    """Tool calls that have no result yet in live sessions - the ones likely waiting on you.
+
+    Calls without a result in a session that is archived or not running are listed under
+    'unresolved', not 'pending': no approval is possible there.
+    """
     live = store.live_processes()
     one = _state["session"]  # without -s: every live session
     if one:
         recs = [store.find_record(one)]
     else:
         recs = [r for r in store.load_records() if r["sessionId"] in live and not r.get("isArchived")]
-    rows = [p for r in recs for p in _pending(r) if p["waiting_seconds"] >= min_wait]
-    return {"count": len(rows), "pending": rows,
-            "note": "A pending call is waiting for approval when its session is in Manual, Accept edits or Plan mode; otherwise it may simply be running."}, \
-        _human([{k: p[k] for k in ("session", "index", "name", "summary", "waiting_seconds")} for p in rows])
+    found = [p for r in recs for p in _pending(r)]
+    rows = [p for p in found if p["state"] != "unresolved_session_not_live" and p["waiting_seconds"] >= min_wait]
+    unresolved = [p for p in found if p["state"] == "unresolved_session_not_live"]
+    return {"count": len(rows), "pending": rows, "unresolved": unresolved,
+            "note": "state 'awaiting_approval' means the session process reports it is waiting, or it is in a manual "
+                    "permission mode and has been idle on the call; 'running_or_unknown' may simply be running."}, \
+        _human([{k: p[k] for k in ("session", "index", "name", "summary", "state", "waiting_seconds")} for p in rows])
 
 
 @cmd(approvals, "show", session=True)

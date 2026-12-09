@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import plistlib
+import time
 from pathlib import Path
 
 from cli_anything.claude_desktop.core.errors import CliError
@@ -62,6 +63,76 @@ class MacOSBackend(PlatformBackend):
 
     def reveal_path(self, path: Path) -> None:
         run(["open", "-R", str(path)])
+
+    # ------------------------------------------------------- UI automation
+    def ui_permission_status(self) -> dict:
+        """Ask macOS whether this process is trusted for Accessibility (needed to send keys)."""
+        try:
+            import ctypes
+            lib = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+            lib.AXIsProcessTrusted.restype = ctypes.c_bool
+            granted = bool(lib.AXIsProcessTrusted())
+        except Exception as exc:
+            return {"granted": None, "detail": f"could not ask macOS ({type(exc).__name__})"}
+        return {"granted": granted,
+                "detail": "Accessibility permission granted" if granted else
+                "Accessibility permission is NOT granted to the program running this command"}
+
+    def frontmost_is_claude(self) -> bool | None:
+        front = run(["lsappinfo", "front"])
+        if front.returncode != 0 or not front.stdout.strip():
+            return None
+        info = run(["lsappinfo", "info", "-only", "bundleid", front.stdout.strip()])
+        if info.returncode != 0 or "=" not in info.stdout:
+            return None
+        return BUNDLE_ID in info.stdout
+
+    _MODIFIERS = {"command": "kCGEventFlagMaskCommand", "shift": "kCGEventFlagMaskShift",
+                  "option": "kCGEventFlagMaskAlternate", "alt": "kCGEventFlagMaskAlternate",
+                  "ctrl": "kCGEventFlagMaskControl", "control": "kCGEventFlagMaskControl"}
+
+    def send_keys(self, combo: str) -> None:
+        """Post the key with its modifier flags set on the event itself.
+
+        pyautogui.hotkey() presses modifiers as separate key events; on current macOS the
+        modifier can be lost, so "cmd+v" arrives as a plain "v". Setting the flags on the
+        key event is the reliable form. Falls back to pyautogui when Quartz is unavailable.
+        """
+        gui = self._pyautogui()
+        try:
+            import Quartz  # type: ignore
+            from pyautogui._pyautogui_osx import keyboardMapping  # type: ignore
+        except Exception:
+            return super().send_keys(combo)
+        keys = [self._KEY_NAMES.get(k, k) for k in combo.split("+")]
+        flags, normal = 0, []
+        for k in keys:
+            if k in self._MODIFIERS:
+                flags |= getattr(Quartz, self._MODIFIERS[k])
+            else:
+                normal.append(k)
+        if not normal:
+            return super().send_keys(combo)
+        codes = []
+        for k in normal:
+            code = keyboardMapping.get(k)
+            if code is None:
+                raise CliError("unknown_key", f"No macOS key code for '{k}' in '{combo}'.", os_name=self.name)
+            codes.append(code)
+        try:
+            gui.failSafeCheck()
+            source = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+            for code in codes:
+                for is_down in (True, False):
+                    event = Quartz.CGEventCreateKeyboardEvent(source, code, is_down)
+                    Quartz.CGEventSetFlags(event, flags)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+                    time.sleep(0.03)
+        except CliError:
+            raise
+        except Exception as exc:
+            raise self._ui_error(exc) from exc
 
     def _clipboard_commands(self):
         return [["pbcopy"]], [["pbpaste"]]

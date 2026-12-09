@@ -245,11 +245,34 @@ class PlatformBackend:
 
     _KEY_NAMES = {"cmd": "command", "esc": "escape", "return": "enter", "`": "`"}
 
+    def ui_permission_status(self) -> dict:
+        """Whether this process may send synthetic input. granted: True, False, or None (cannot tell)."""
+        return {"granted": None, "detail": f"not checked on {self.display_name}"}
+
+    def frontmost_is_claude(self) -> bool | None:
+        """True / False when the OS can say whether Claude Desktop is the frontmost app, else None."""
+        return None
+
+    def _ui_error(self, exc: Exception) -> CliError:
+        """Turn an exception from the input library into a coded error (keeps the JSON envelope)."""
+        if type(exc).__name__ == "FailSafeException":
+            return CliError(
+                "ui_failsafe",
+                "UI automation was aborted by the fail-safe: the mouse pointer is in a screen corner. Nothing more was sent.",
+                hint="Move the pointer away from the screen corners and run the command again.", os_name=self.name)
+        return CliError("ui_send_failed", f"Sending input failed on {self.display_name}: {type(exc).__name__}: {exc}",
+                        hint=self.ui_permission_note, os_name=self.name)
+
     def send_keys(self, combo: str) -> None:
         """Press one combo given in this OS's notation (already translated)."""
         gui = self._pyautogui()
         keys = [self._KEY_NAMES.get(k, k) for k in combo.split("+")]
-        gui.hotkey(*keys)
+        try:
+            gui.hotkey(*keys)
+        except CliError:
+            raise
+        except Exception as exc:  # FailSafeException and anything else the input library raises
+            raise self._ui_error(exc) from exc
 
     def paste_text(self, text: str) -> None:
         """Type text by placing it on the clipboard and pasting (layout-independent)."""
