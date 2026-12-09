@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.5.0 - 2026-12-09
+
+Fixes for the findings of the fifth end-to-end review ([REVIEW-1.4.0.md](REVIEW-1.4.0.md)), the last of a
+three-round review loop. That review confirmed live on macOS that the 1.4.0 fixes work: a text field on a
+top-level Browser page is blocked, `chat queue-add` reports a visibly queued message as unknown and not as an error,
+and the recovery hint names a working command.
+
+### Fixed
+- **A text field in a nested frame of a Browser page still received the prompt.** The macOS focus check now reads
+  every page around the focused control, up to the top. All of them must be Claude's own interface; a frame
+  (`about:srcdoc`, `about:blank`), a non-web address or an address that cannot be read stops the run with
+  `composer_not_focused`. Only "no page reported at all" still counts as unknown and goes ahead.
+- **`chat slash` / `chat compact` accepted a quoted command marker as proof.** `command_recorded` now needs a
+  complete user record that starts with the app's command marker; an assistant message quoting it does not count.
+- **The second Enter of a slash command was not guarded.** Focus is now checked before every Enter.
+
+### Changed
+- 8 more regression tests (173 passed, 2 skipped on macOS).
+
+### Not verified
+- These three fixes are covered by tests with a mocked accessibility and key layer only. No review has run v1.5.0
+  against the live window.
+- `chat compact` can return `verified: null` while compaction is still running: the app writes the command record
+  only when it finishes (seen live in the review).
+
 ## 1.4.0 - 2026-12-09
 
 Fixes for the findings of the fourth end-to-end review ([REVIEW-1.3.0.md](REVIEW-1.3.0.md)). That review confirmed

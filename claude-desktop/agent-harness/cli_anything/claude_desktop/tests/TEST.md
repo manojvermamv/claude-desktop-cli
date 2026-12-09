@@ -322,3 +322,17 @@ The fourth review (`REVIEW-1.3.0.md`) confirmed live that the v1.3.0 fixes work 
 New tests (`TestReview130`): a field in a Browser page stops before paste, focus is checked again before Enter, Claude's own page or an unknown page goes ahead, the hint names a command that exists, unrelated transcript growth is not verification, a queued message not seen in the files is `unknown` and not an error.
 
 Not verified: the page-address check uses a mocked accessibility layer in tests and has not been run against the live window.
+
+### v1.5.0 (2026-12-09): fixes from the fifth review
+
+The fifth review (`REVIEW-1.4.0.md`) confirmed live that the v1.4.0 fixes work for a top-level Browser page field, for queue reporting and for the hint. It found three further problems; all are addressed in v1.5.0.
+
+| | Count |
+|---|---|
+| Collected | 175 |
+| Passed | 173 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+
+New tests (`TestReview140`): a nested, unknown or non-Claude page stops before paste, no page reported goes ahead, every Enter of a slash command is guarded, a quoted marker in an assistant or user sentence is not the command, a command record with text blocks counts and a cut line does not.
+
+Not verified: no review has run v1.5.0 against the live Claude Desktop window.

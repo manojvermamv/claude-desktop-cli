@@ -36,7 +36,7 @@ Needs Python 3.10+, Claude Desktop's local data, `git` for diffs, `gh` for pull 
    `prompt_not_delivered` otherwise; read `error.details.recorded_instead` and tell the user. Do not
    blindly retry a failed send: look at the session first. Other UI commands return `"verified": null`.
 9. Before typing and before Enter, the CLI (macOS) checks keyboard focus and stops with
-   `composer_not_focused` when a page or a field of a web page in the Browser pane has it (close the
+   `composer_not_focused` when a page, or a field of a web page or frame in the Browser pane, has it (close the
    Browser pane with `browser pane`, then retry). If `chat send` fails with `prompt_not_delivered`,
    stop and tell the user. Never combine `--wait` with `--no-verify`. `chat send --wait` fails with
    `no_reply` when the turn ended without an answer. `chat queue-add` returns `verified: null`,

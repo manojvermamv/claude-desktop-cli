@@ -259,8 +259,8 @@ class PlatformBackend:
         return self.focused_context().get("role")
 
     def focused_context(self) -> dict:
-        """{"role", "page_url"} of the focused control; both None where the OS cannot tell."""
-        return {"role": None, "page_url": None}
+        """{"role", "page_url", "page_urls"} of the focused control; empty where the OS cannot tell."""
+        return {"role": None, "page_url": None, "page_urls": []}
 
     def _ui_error(self, exc: Exception) -> CliError:
         """Turn an exception from the input library into a coded error (keeps the JSON envelope)."""

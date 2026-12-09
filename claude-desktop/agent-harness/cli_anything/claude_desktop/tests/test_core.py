@@ -443,7 +443,10 @@ class FakeBackend:
     def require_app(self): self.calls.append(("require_app",))
     granted, front, role, page_url = True, True, "AXTextArea", "https://claude.ai/epitaxy"
     def focused_role(self): return self.role
-    def focused_context(self): return {"role": self.role, "page_url": self.page_url}
+    page_urls = None
+    def focused_context(self):
+        urls = self.page_urls if self.page_urls is not None else ([self.page_url] if self.page_url else [])
+        return {"role": self.role, "page_url": urls[-1] if urls else None, "page_urls": urls}
     def ui_unsupported_reason(self): return None
     def ui_permission_status(self): return {"granted": self.granted, "detail": "fake"}
     def frontmost_is_claude(self): return self.front
@@ -1026,7 +1029,7 @@ class TestReview130:
         assert err.value.code == "composer_not_focused"
         assert ("keys", "enter") not in fb.calls
 
-    @pytest.mark.parametrize("url", ["https://claude.ai/epitaxy/x", "https://app.claude.ai/", None, "file:///x.html"])
+    @pytest.mark.parametrize("url", ["https://claude.ai/epitaxy/x", "https://app.claude.ai/", None])
     def test_claude_own_page_or_unknown_goes_ahead(self, fake_env, monkeypatch, url):
         fb = _fake_backend(monkeypatch, page_url=url)
         ui.perform("chat send", ui.open_session_steps(S1) + cli_mod._send_steps("hi"))
@@ -1047,3 +1050,43 @@ class TestReview130:
         code, out = run_json("chat", "queue-add", "-s", S1, "later please", "--verify-timeout", "0")
         assert code == 0 and out["data"]["verified"] is None and out["data"]["delivered"] == "unknown"
         assert "NOT send it" in out["data"]["note"]
+
+
+# ------------------------------------------------- fixes from the v1.4.0 review
+class TestReview140:
+    _sent = TestReview120._sent
+
+    @pytest.mark.parametrize("urls", [
+        ["about:srcdoc", "http://127.0.0.1:8123/outer.html"],   # the review's live failure: a nested frame
+        ["about:srcdoc"], [None], ["file:///x.html"],           # address unknown or not Claude's
+        ["about:blank", "https://claude.ai/epitaxy"],           # a frame inside Claude's page is not the message box
+    ])
+    def test_nested_or_unknown_page_stops_before_paste(self, fake_env, monkeypatch, urls):
+        fb = _fake_backend(monkeypatch, role="AXTextField", page_urls=urls)
+        with pytest.raises(CliError) as err:
+            ui.perform("chat send", ui.open_session_steps(S1) + cli_mod._send_steps("hi"))
+        assert err.value.code == "composer_not_focused"
+        assert not [c for c in fb.calls if c[0] == "paste"]
+
+    def test_no_page_reported_is_unknown_and_goes_ahead(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch, role=None, page_urls=[])
+        ui.perform("chat send", ui.open_session_steps(S1) + cli_mod._send_steps("hi"))
+        assert ("paste", "hi") in fb.calls
+
+    def test_every_enter_of_a_slash_command_is_guarded(self):
+        steps = cli_mod._send_steps("/compact", repeat_send=True)
+        enters = [i for i, s in enumerate(steps) if s == ("keys", "enter")]
+        assert len(enters) == 2 and all(steps[i - 1] == ("text_focus",) for i in enters)
+
+    def test_quoted_marker_in_an_assistant_record_is_not_the_command(self, fake_env, monkeypatch):
+        self._sent(monkeypatch, _assistant("You ran <command-name>/context</command-name> earlier.", "a-quote"),
+                   _user("I typed <command-name>/context</command-name> in a sentence", "u-quote"))
+        monkeypatch.setattr(store, "wait_for", lambda pred, timeout, interval=1.0: pred())
+        d = run_json("chat", "slash", "context", "-s", S1)[1]["data"]
+        assert d["command_recorded"] is False and d["verified"] is None
+
+    def test_command_record_with_text_blocks_counts(self):
+        rec = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}]}}
+        assert cli_mod._command_recorded(json.dumps(rec) + "\n", "compact") is True
+        assert cli_mod._command_recorded(json.dumps(rec)[:-20], "compact") is False  # cut line

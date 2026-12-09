@@ -781,7 +781,7 @@ def _send_steps(text: str, focus: bool = True, send: str = "send", repeat_send: 
     lead = [ui.shortcut("focus-prompt"), ("wait", 0.3)] if focus else []
     steps = lead + [("text_focus",), ("paste", text), ("wait", 0.2), ("text_focus",), ui.shortcut(send)]
     if repeat_send:
-        steps += [("wait", 0.4), ui.shortcut(send)]
+        steps += [("wait", 0.4), ("text_focus",), ui.shortcut(send)]
     return steps
 
 
@@ -809,6 +809,30 @@ def _written_since(rec: dict, marks: dict) -> str:
     return "".join(out)
 
 
+def _command_recorded(written: str, command: str) -> bool:
+    """True when a complete user record in `written` is the app's own record of this slash command.
+
+    The app records a slash command as a user message whose text starts with <command-name>/x</command-name>.
+    An assistant message that merely quotes that marker does not count.
+    """
+    marker = f"<command-name>/{command}</command-name>"
+    for line in written.splitlines():
+        if marker not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue  # a half-written or cut line
+        if not isinstance(record, dict) or record.get("type") != "user":
+            continue
+        content = (record.get("message") or {}).get("content")
+        texts = [content] if isinstance(content, str) else [
+            b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text"]
+        if any(t.lstrip().startswith(marker) for t in texts if isinstance(t, str)):
+            return True
+    return False
+
+
 def _confirm_command(rec: dict, result: dict, marks: dict, command: str, timeout: float = 10.0) -> dict:
     """After a slash command: look for the command's own record in what the transcript gained.
 
@@ -817,8 +841,7 @@ def _confirm_command(rec: dict, result: dict, marks: dict, command: str, timeout
     """
     if not result.get("executed"):
         return result
-    needle = f"<command-name>/{command}</command-name>"
-    found = bool(store.wait_for(lambda: needle in _written_since(rec, marks), timeout, 1.0))
+    found = bool(store.wait_for(lambda: _command_recorded(_written_since(rec, marks), command), timeout, 1.0))
     activity = found or bool(_written_since(rec, marks))
     result["transcript_activity"] = activity
     result["command_recorded"] = found

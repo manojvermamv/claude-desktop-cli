@@ -121,16 +121,26 @@ NOT_A_TEXT_FIELD = {"AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"}
 APP_HOSTS = ("claude.ai", "claude.com")
 
 
-def _foreign_page(url: str | None) -> bool:
-    """True when the focused control sits in a web page that is not Claude's own interface."""
+def _is_app_page(url: str | None) -> bool:
     if not url:
         return False
     from urllib.parse import urlparse
     parts = urlparse(url)
-    if parts.scheme not in ("http", "https"):
-        return False
     host = (parts.hostname or "").lower()
-    return not any(host == h or host.endswith("." + h) for h in APP_HOSTS)
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in APP_HOSTS)
+
+
+def _foreign_page(ctx: dict) -> bool:
+    """True when the focused control sits in a web page that is not Claude's own interface.
+
+    Every page around the control must be Claude's own: a frame inside another page (about:srcdoc,
+    about:blank) or a page whose address cannot be read does not count as Claude's.
+    No page at all (the OS reported none) is unknown, not foreign.
+    """
+    urls = ctx.get("page_urls")
+    if urls is None:
+        urls = [ctx["page_url"]] if ctx.get("page_url") else []
+    return bool(urls) and not all(_is_app_page(u) for u in urls)
 
 
 def _require_text_focus(backend, action: str) -> str | None:
@@ -143,19 +153,19 @@ def _require_text_focus(backend, action: str) -> str | None:
         return None
 
     def bad(ctx):
-        return ctx.get("role") in NOT_A_TEXT_FIELD or _foreign_page(ctx.get("page_url"))
+        return ctx.get("role") in NOT_A_TEXT_FIELD or _foreign_page(ctx)
     ctx = backend.focused_context()
     if bad(ctx):
         time.sleep(0.5)  # the focus shortcut may still be landing
         ctx = backend.focused_context()
     if bad(ctx):
         role = ctx.get("role")
-        where = (f"in a field of a web page in the Browser pane ({role})" if _foreign_page(ctx.get("page_url"))
+        where = (f"in a field of a web page in the Browser pane ({role})" if _foreign_page(ctx)
                  else f"on a page ({role})")
         raise CliError("composer_not_focused",
                        f"'{action}' stopped: keyboard focus is {where}, not on the message box. "
                        "Nothing further was typed and nothing was sent.",
                        hint="A page inside the Browser pane holds focus. Close the Browser pane "
                             "('browser pane' toggles it) or click the message box once, then retry.",
-                       os_name=backend.name, details={"focused_role": role, "in_browser_page": _foreign_page(ctx.get("page_url"))})
+                       os_name=backend.name, details={"focused_role": role, "in_browser_page": _foreign_page(ctx)})
     return ctx.get("role")

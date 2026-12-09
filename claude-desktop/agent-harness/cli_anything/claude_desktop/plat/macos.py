@@ -95,12 +95,12 @@ class MacOSBackend(PlatformBackend):
     def focused_context(self) -> dict:
         """What has keyboard focus: {"role": ..., "page_url": ...}.
 
-        page_url is the address of the web page that contains the focused control (the nearest
-        AXWebArea ancestor). Claude's own interface and a page shown in its Browser pane are
-        different pages, which is how the message box is told apart from a field in a web page.
-        Either value is None when macOS does not say.
+        page_urls lists the address of every web page the focused control sits in, innermost first
+        (a control in a frame has several; an address macOS does not give is None). page_url is the
+        outermost one. Claude's own interface and a page shown in its Browser pane are different
+        pages, which is how the message box is told apart from a field in a web page.
         """
-        out = {"role": None, "page_url": None}
+        out = {"role": None, "page_url": None, "page_urls": []}
         try:
             import ctypes
             ax = ctypes.cdll.LoadLibrary(
@@ -162,16 +162,17 @@ class MacOSBackend(PlatformBackend):
                 return out
             out["role"] = text_attr(element, "AXRole")
             role = out["role"]
-            for _ in range(80):  # walk up to the page that holds the control
+            for _ in range(200):  # walk to the top: a control can sit in nested pages (frames)
                 if role == "AXWebArea":
-                    out["page_url"] = text_attr(element, "AXURL")
-                    break
+                    out["page_urls"].append(text_attr(element, "AXURL"))
                 parent = attr(element, "AXParent")
                 cf.CFRelease(element)
                 element = parent
                 if not element:
                     break
                 role = text_attr(element, "AXRole")
+            if out["page_urls"]:
+                out["page_url"] = out["page_urls"][-1]
             if element:
                 cf.CFRelease(element)
         except Exception:
