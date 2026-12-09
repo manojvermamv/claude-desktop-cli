@@ -1090,3 +1090,14 @@ class TestReview140:
             {"type": "text", "text": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}]}}
         assert cli_mod._command_recorded(json.dumps(rec) + "\n", "compact") is True
         assert cli_mod._command_recorded(json.dumps(rec)[:-20], "compact") is False  # cut line
+
+
+# ------------------------------------------------- fixes from the v1.5.0 review
+class TestReview150:
+    def test_reported_pre_paste_role_is_the_first_sample(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        roles = iter(["AXTextArea", "AXTextField", "AXComboBox"])
+        fb.focused_context = lambda: {"role": next(roles), "page_url": None, "page_urls": []}
+        out = ui.perform("chat slash", ui.open_session_steps(S1) + cli_mod._send_steps("/context", repeat_send=True))
+        assert out["checks"]["focused_role_before_paste"] == "AXTextArea"
+        assert out["checks"]["focused_roles"] == ["AXTextArea", "AXTextField", "AXComboBox"]

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.1 - 2026-12-09
+
+A sixth review ([REVIEW-1.5.0.md](REVIEW-1.5.0.md)) ran v1.5.0 against the live app on macOS and confirmed all
+three 1.5.0 fixes: a text field in a nested frame of a Browser page is blocked before any paste, the second Enter of
+`chat slash` / `chat compact` is blocked when focus moves after the first, and both commands still submit normally.
+
+### Fixed
+- **`checks.focused_role_before_paste` reported the last focus sample, not the one taken before the paste.** It now
+  reports the first; `checks.focused_roles` lists every sample in order.
+
+### Known limit, not fixed
+- `chat slash` reports `verified: true` for a user message whose text starts with the literal
+  `<command-name>/x</command-name>` marker. The app records a real slash command in exactly that form, so the two
+  cannot be told apart from the files. It needs someone to type that marker as a prompt during the check.
+
+### Tests
+- 1 more regression test (174 passed, 2 skipped on macOS).
+
 ## 1.5.0 - 2026-12-09
 
 Fixes for the findings of the fifth end-to-end review ([REVIEW-1.4.0.md](REVIEW-1.4.0.md)), the last of a

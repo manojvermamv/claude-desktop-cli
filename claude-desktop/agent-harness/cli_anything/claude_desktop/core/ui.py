@@ -91,8 +91,9 @@ def perform(action: str, steps: list[Step], *, dry_run: bool = False) -> dict:
             focus_roles.append(_require_text_focus(backend, action))
     result["executed"] = True
     result["checks"] = {"input_permission": permission.get("granted"), "claude_was_frontmost": frontmost}
-    if focus_roles:
-        result["checks"]["focused_role_before_paste"] = focus_roles[-1]
+    if focus_roles:  # the first check runs before the paste, the later ones before each Enter
+        result["checks"]["focused_role_before_paste"] = focus_roles[0]
+        result["checks"]["focused_roles"] = focus_roles
     result["verified"] = None
     result["note"] = ("Input was sent, but its effect is not confirmed by this command. "
                       "Confirm it with a read command (for example 'chat read' or 'sessions show').")

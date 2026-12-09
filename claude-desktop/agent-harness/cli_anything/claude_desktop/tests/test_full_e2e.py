@@ -64,7 +64,7 @@ class TestCLISubprocess:
         assert proc.returncode == 0 and "sessions" in proc.stdout and "side-chat" in proc.stdout
 
     def test_version(self):
-        assert "1.5.0" in _run(["--version"]).stdout
+        assert "1.5.1" in _run(["--version"]).stdout
 
     def test_module_entry_point(self):
         proc = subprocess.run([sys.executable, "-m", "cli_anything.claude_desktop", "--help"],

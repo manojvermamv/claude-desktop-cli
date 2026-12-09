@@ -336,3 +336,15 @@ The fifth review (`REVIEW-1.4.0.md`) confirmed live that the v1.4.0 fixes work f
 New tests (`TestReview140`): a nested, unknown or non-Claude page stops before paste, no page reported goes ahead, every Enter of a slash command is guarded, a quoted marker in an assistant or user sentence is not the command, a command record with text blocks counts and a cut line does not.
 
 Not verified: no review has run v1.5.0 against the live Claude Desktop window.
+
+### v1.5.1 (2026-12-09): after the sixth review
+
+The sixth review (`REVIEW-1.5.0.md`) ran v1.5.0 live and passed all three of its fixes (nested frame blocked, second Enter guarded, normal slash commands still submit). It found two minor problems in fixtures; one is fixed, one is documented as a limit.
+
+| | Count |
+|---|---|
+| Collected | 176 |
+| Passed | 174 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+
+New test (`TestReview150`): the reported pre-paste role is the first focus sample, and all samples are listed in order.

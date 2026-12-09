@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f)
 ![JSON](https://img.shields.io/badge/output---json%20everywhere-2ea44f)
-![Tests](https://img.shields.io/badge/tests-173%20passed%20on%20macOS-2ea44f)
+![Tests](https://img.shields.io/badge/tests-174%20passed%20on%20macOS-2ea44f)
 [![CI](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml)
 ![Status](https://img.shields.io/badge/status-early%20release-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -363,7 +363,7 @@ python -m pytest -m "not real_app and not real_display and not needs_clipboard" 
 CLI_ANYTHING_FORCE_INSTALLED=1 python -m pytest -v -s                             # full local run
 ```
 
-Latest result on macOS: **173 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
+Latest result on macOS: **174 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
 
 Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claude_desktop/tests/TEST.md).
 
@@ -371,11 +371,11 @@ Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claud
 
 ## Known limits
 
-- **UI automation is only partly proven live, and only on macOS.** Five independent reviews ([v1.0.0](REVIEW.md), [v1.1.0](REVIEW-1.1.0.md), [v1.2.0](REVIEW-1.2.0.md), [v1.3.0](REVIEW-1.3.0.md), [v1.4.0](REVIEW-1.4.0.md)) ran commands against the real app. These worked live: `sessions switch`, `sessions new`, `sessions next/previous`, `chat send` (exact Unicode prompt, verified, also from Browser address bar, Terminal and Changes focus), `chat stop`, `chat mention`, `chat slash context`, `chat compact`, `chat queue-add` (queued in the app), `chat view-mode`, `side-chat open/close`, `browser select-element`, `window close-pane`, `app focus`, `shortcuts show`, the model and permission menus, and the Changes, Terminal and Browser pane toggles. The rest are dry-run only.
+- **UI automation is only partly proven live, and only on macOS.** Six independent reviews ([v1.0.0](REVIEW.md), [v1.1.0](REVIEW-1.1.0.md), [v1.2.0](REVIEW-1.2.0.md), [v1.3.0](REVIEW-1.3.0.md), [v1.4.0](REVIEW-1.4.0.md), [v1.5.0](REVIEW-1.5.0.md)) ran commands against the real app. These worked live: `sessions switch`, `sessions new`, `sessions next/previous`, `chat send` (exact Unicode prompt, verified, also from Browser address bar, Terminal and Changes focus), `chat stop`, `chat mention`, `chat slash context`, `chat compact`, `chat queue-add` (queued in the app), `chat view-mode`, `side-chat open/close`, `browser select-element`, `window close-pane`, `app focus`, `shortcuts show`, the model and permission menus, and the Changes, Terminal and Browser pane toggles. The rest are dry-run only.
 - **Keyboard focus is checked only on macOS.** Before typing and before every Enter, the CLI reads which control has focus and stops with `composer_not_focused` when it is a page, or a field on a web page (or in a frame of one) in the Browser pane. It cannot tell the message box from another text field of Claude's own interface, and on Windows and Linux it cannot read focus at all. `chat send` still verifies the transcript afterwards.
 - **A queued message may be invisible to the CLI.** The app can hold a queued message without writing it to the transcript. `chat queue-add` then returns `verified: null`, `delivered: "unknown"`: look at the app before sending again.
 - **`chat compact` may return `verified: null`** while compaction is still running, because the app records the command when it finishes.
-- **New in v1.5.0 and not yet run live:** the nested-frame part of the focus check, the guarded second Enter, and the stricter slash-command check.
+- **`chat slash` trusts the transcript's command marker.** A typed prompt that starts with the literal `<command-name>/x</command-name>` text looks the same in the files as a real slash command.
 - **`chat effort` did not open the effort menu** in the live check on app 18.57950.1. Treat it as not working there.
 - **`shortcuts show` opens a page under Settings** in current app versions. It changes nothing, but be aware of it.
 - **Approval history cannot tell "allowed once" from "always allow".** The app's stored value was `user_permanent` for a request that was allowed once.
