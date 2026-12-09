@@ -310,9 +310,9 @@ fix for each item. Then run `app logs -n 30` and point out any errors.
 
 | OS | Official app build | Unit tests | Real end-to-end run |
 |---|---|---|---|
-| macOS | Yes | Passed | Yes (read side; see [Known limits](#known-limits)) |
-| Windows | Yes | Not run on a Windows machine | No |
-| Linux | Beta (.deb / apt) | Not run on a Linux machine | No |
+| macOS | Yes | Passed locally and in CI | Yes (read side; see [Known limits](#known-limits)) |
+| Windows | Yes | Passed in CI (GitHub Actions) | No |
+| Linux | Beta (.deb / apt) | Passed in CI (GitHub Actions) | No |
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
