@@ -6,7 +6,7 @@ README = Path(__file__).parent / "cli_anything" / "claude_desktop" / "README.md"
 
 setup(
     name="cli-anything-claude-desktop",
-    version="1.3.0",
+    version="1.4.0",
     description="Agent-native CLI for Claude Desktop's Code mode (Windows, macOS, Linux)",
     long_description=README.read_text(encoding="utf-8") if README.is_file() else "",
     long_description_content_type="text/markdown",

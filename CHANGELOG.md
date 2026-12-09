@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.4.0 - 2026-12-09
+
+Fixes for the findings of the fourth end-to-end review ([REVIEW-1.3.0.md](REVIEW-1.3.0.md)). That review confirmed
+live on macOS that the 1.3.0 fixes work: a non-editable Browser page is blocked with `composer_not_focused`,
+`chat slash context` and `chat compact` submit, and `Cmd+Enter` queues a message while Claude is working.
+
+### Fixed
+- **A text field on a page in the Browser pane could still receive the prompt.** On macOS the CLI now also reads
+  the address of the web page that contains the focused control and stops with `composer_not_focused` when that page
+  is not Claude's own interface. The check runs before the paste and again before Enter.
+- **`chat queue-add` reported `queue_not_confirmed` while the app was holding the message in its queue.** The app
+  can queue a message without writing it to the transcript. That case is now `verified: null`,
+  `delivered: "unknown"` with a warning not to resend, not an error.
+- **`chat slash` / `chat compact` called any transcript growth "verified".** `verified` is now true only when the
+  transcript recorded that command (`command_recorded`); other activity gives `verified: null`.
+- **The `composer_not_focused` hint named a command that does not exist.** It now names `browser pane`.
+
+### Changed
+- 8 more regression tests (165 passed, 2 skipped on macOS).
+
+### Not verified
+- The page-address check is covered by tests with a mocked accessibility layer only. It assumes Claude Desktop's
+  own interface is served from `claude.ai` / `claude.com`.
+
 ## 1.3.0 - 2026-12-09
 
 Fixes for the findings of the third end-to-end review ([REVIEW-1.2.0.md](REVIEW-1.2.0.md)). That review confirmed

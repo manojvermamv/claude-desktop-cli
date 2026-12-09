@@ -90,6 +90,17 @@ class MacOSBackend(PlatformBackend):
 
     def focused_role(self) -> str | None:
         """Accessibility role of the element that has keyboard focus (for example AXTextArea), or None."""
+        return self.focused_context().get("role")
+
+    def focused_context(self) -> dict:
+        """What has keyboard focus: {"role": ..., "page_url": ...}.
+
+        page_url is the address of the web page that contains the focused control (the nearest
+        AXWebArea ancestor). Claude's own interface and a page shown in its Browser pane are
+        different pages, which is how the message box is told apart from a field in a web page.
+        Either value is None when macOS does not say.
+        """
+        out = {"role": None, "page_url": None}
         try:
             import ctypes
             ax = ctypes.cdll.LoadLibrary(
@@ -104,6 +115,9 @@ class MacOSBackend(PlatformBackend):
             cf.CFGetTypeID.restype = ctypes.c_ulong
             cf.CFGetTypeID.argtypes = [vp]
             cf.CFStringGetTypeID.restype = ctypes.c_ulong
+            cf.CFURLGetTypeID.restype = ctypes.c_ulong
+            cf.CFURLGetString.restype = vp
+            cf.CFURLGetString.argtypes = [vp]
             cf.CFRelease.argtypes = [vp]
             ax.AXUIElementCreateSystemWide.restype = vp
             ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
@@ -112,31 +126,57 @@ class MacOSBackend(PlatformBackend):
 
             def attr(element, name):
                 key = cf.CFStringCreateWithCString(None, name.encode(), utf8)
-                out = vp()
-                err = ax.AXUIElementCopyAttributeValue(element, key, ctypes.byref(out))
+                value = vp()
+                err = ax.AXUIElementCopyAttributeValue(element, key, ctypes.byref(value))
                 cf.CFRelease(key)
-                return out.value if err == 0 and out.value else None
+                return value.value if err == 0 and value.value else None
+
+            def text(ref):
+                """Python text of a CFString or CFURL (not released here)."""
+                if not ref:
+                    return None
+                kind = cf.CFGetTypeID(ref)
+                if kind == cf.CFURLGetTypeID():
+                    ref = cf.CFURLGetString(ref)
+                elif kind != cf.CFStringGetTypeID():
+                    return None
+                buf = ctypes.create_string_buffer(4096)
+                if ref and cf.CFStringGetCString(ref, buf, 4096, utf8):
+                    return buf.value.decode("utf-8", "replace") or None
+                return None
+
+            def text_attr(element, name):
+                ref = attr(element, name)
+                try:
+                    return text(ref)
+                finally:
+                    if ref:
+                        cf.CFRelease(ref)
 
             system = ax.AXUIElementCreateSystemWide()
             if not system:
-                return None
-            focused = attr(system, "AXFocusedUIElement")
+                return out
+            element = attr(system, "AXFocusedUIElement")
             cf.CFRelease(system)
-            if not focused:
-                return None
-            role = attr(focused, "AXRole")
-            cf.CFRelease(focused)
-            if not role:
-                return None
-            text = None
-            if cf.CFGetTypeID(role) == cf.CFStringGetTypeID():
-                buf = ctypes.create_string_buffer(256)
-                if cf.CFStringGetCString(role, buf, 256, utf8):
-                    text = buf.value.decode("utf-8", "replace") or None
-            cf.CFRelease(role)
-            return text
+            if not element:
+                return out
+            out["role"] = text_attr(element, "AXRole")
+            role = out["role"]
+            for _ in range(80):  # walk up to the page that holds the control
+                if role == "AXWebArea":
+                    out["page_url"] = text_attr(element, "AXURL")
+                    break
+                parent = attr(element, "AXParent")
+                cf.CFRelease(element)
+                element = parent
+                if not element:
+                    break
+                role = text_attr(element, "AXRole")
+            if element:
+                cf.CFRelease(element)
         except Exception:
-            return None
+            pass
+        return out
 
     _MODIFIERS = {"command": "kCGEventFlagMaskCommand", "shift": "kCGEventFlagMaskShift",
                   "option": "kCGEventFlagMaskAlternate", "alt": "kCGEventFlagMaskAlternate",

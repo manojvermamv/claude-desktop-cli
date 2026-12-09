@@ -779,34 +779,59 @@ def _send_steps(text: str, focus: bool = True, send: str = "send", repeat_send: 
     command from the autocomplete list.
     """
     lead = [ui.shortcut("focus-prompt"), ("wait", 0.3)] if focus else []
-    steps = lead + [("text_focus",), ("paste", text), ("wait", 0.2), ui.shortcut(send)]
+    steps = lead + [("text_focus",), ("paste", text), ("wait", 0.2), ("text_focus",), ui.shortcut(send)]
     if repeat_send:
         steps += [("wait", 0.4), ui.shortcut(send)]
     return steps
 
 
-def _transcript_size(rec: dict) -> int:
-    total = 0
+def _transcript_marks(rec: dict) -> dict:
+    """Size of each transcript file of the session, to read only what is written afterwards."""
+    marks = {}
     for p in store.session_transcripts(rec):
         try:
-            total += p.stat().st_size
+            marks[str(p)] = p.stat().st_size
         except OSError:
             pass
-    return total
+    return marks
 
 
-def _confirm_activity(rec: dict, result: dict, size_before: int, timeout: float = 10.0) -> dict:
-    """After a slash command: say whether the session's transcript recorded anything new."""
+def _written_since(rec: dict, marks: dict) -> str:
+    """Raw transcript text written after `marks` was taken (new files count from their start)."""
+    out = []
+    for p in store.session_transcripts(rec):
+        try:
+            with open(p, "rb") as fh:
+                fh.seek(marks.get(str(p), 0))
+                out.append(fh.read().decode("utf-8", "replace"))
+        except OSError:
+            pass
+    return "".join(out)
+
+
+def _confirm_command(rec: dict, result: dict, marks: dict, command: str, timeout: float = 10.0) -> dict:
+    """After a slash command: look for the command's own record in what the transcript gained.
+
+    verified true = the command record is there; false = nothing was written at all;
+    null = something was written, but not this command (activity is not proof).
+    """
     if not result.get("executed"):
         return result
-    grew = bool(store.wait_for(lambda: _transcript_size(rec) > size_before, timeout, 1.0))
-    result["transcript_activity"] = grew
-    if grew:
-        result.update(verified=True, note="The session's transcript recorded new activity after the command.")
+    needle = f"<command-name>/{command}</command-name>"
+    found = bool(store.wait_for(lambda: needle in _written_since(rec, marks), timeout, 1.0))
+    activity = found or bool(_written_since(rec, marks))
+    result["transcript_activity"] = activity
+    result["command_recorded"] = found
+    if found:
+        result.update(verified=True, note=f"The transcript recorded the command /{command}.")
+    elif activity:
+        result.update(verified=None,
+                      note=f"The transcript gained new records within {timeout:g} seconds, but not the command "
+                           f"/{command}. That is not proof it ran: look at the app before retrying.")
     else:
         result.update(verified=False,
-                      note=f"No new transcript activity within {timeout:g} seconds: the command may still be "
-                           "sitting in the message box. Look at the app before retrying.")
+                      note=f"Nothing was written to the transcript within {timeout:g} seconds: the command may still "
+                           "be sitting in the message box. Look at the app before retrying.")
     return result
 
 
@@ -955,7 +980,9 @@ def chat_send(text, wait_s, verify_timeout, no_verify):
 def chat_queue_add(text, verify_timeout):
     """Queue a message while Claude is working (the app's queue key), then confirm it was queued.
 
-    Fails with 'queue_not_confirmed' when neither the queue nor the conversation shows the exact text.
+    'verified' is true when the exact text shows up as a new queue entry or in the conversation, and
+    null ('delivered': 'unknown') when the files do not show it: the app can hold a queued message
+    without writing it down, so do not send it again before looking at the app.
     """
     if not text.strip():
         raise CliError("empty_prompt", "The message is empty.")
@@ -972,11 +999,13 @@ def chat_queue_add(text, verify_timeout):
         return "recorded" if _find_prompt(rec, text, before) else None
     where = store.wait_for(landed, verify_timeout, 1.0)
     if where is None:
-        raise CliError("queue_not_confirmed",
-                       f"Input was sent, but the exact message is neither in the queue nor in the conversation of "
-                       f"session {rec['sessionId']} after {verify_timeout:g} seconds. Do not retry before looking at the app.",
-                       hint="The text may still be in the message box. The queue key only queues while Claude is working.",
-                       details=_misdelivery(rec, text, before))
+        # The app can hold a queued message in memory without writing it to the transcript (seen live
+        # during a compaction), so "not found" is unknown, not "not delivered".
+        result.update(verified=None, delivered="unknown", recorded_instead=_misdelivery(rec, text, before)["recorded_instead"],
+                      note=f"Input was sent, but after {verify_timeout:g} seconds the message is in neither the transcript's "
+                           "queue nor the conversation. The app may still be holding it in its queue: do NOT send it "
+                           "again before looking at the app, or it may run twice.")
+        return result
     result.update(verified=True, delivered=where,
                   note="The message is waiting in the queue." if where == "queued"
                   else "Claude was not busy any more: the message went straight into the conversation.")
@@ -989,12 +1018,12 @@ def chat_queue_add(text, verify_timeout):
 def chat_slash(command, args):
     """Run a slash command, for example: chat slash compact, chat slash code-review.
 
-    Reports 'transcript_activity' so you can tell a submitted command from one left in the message box.
+    'verified' is true only when the transcript recorded this command; 'transcript_activity' alone is not proof.
     """
     text = "/" + command.lstrip("/") + (" " + " ".join(args) if args else "")
     rec = _rec()
-    size = _transcript_size(rec)
-    return _confirm_activity(rec, _ui("chat slash", _send_steps(text, repeat_send=True)), size)
+    marks = _transcript_marks(rec)
+    return _confirm_command(rec, _ui("chat slash", _send_steps(text, repeat_send=True)), marks, command.lstrip("/"))
 
 
 @cmd(chat, "mention", session=True, tag=UI_TAG)
@@ -1009,8 +1038,8 @@ def chat_mention(path, text):
 def chat_compact():
     """Compact the session (sends /compact)."""
     rec = _rec()
-    size = _transcript_size(rec)
-    return _confirm_activity(rec, _ui("chat compact", _send_steps("/compact", repeat_send=True)), size, 20.0)
+    marks = _transcript_marks(rec)
+    return _confirm_command(rec, _ui("chat compact", _send_steps("/compact", repeat_send=True)), marks, "compact", 20.0)
 
 
 _simple_ui(chat, "stop", "stop", "Stop / interrupt Claude's response.")

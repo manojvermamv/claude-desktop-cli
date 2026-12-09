@@ -308,3 +308,17 @@ The third review (`REVIEW-1.2.0.md`, by another agent against the live app) pass
 New tests (`TestReview120`): page focus stops before paste, text or unknown focus goes ahead, the focus check can be switched off, other platforms report unknown focus, slash presses Enter twice and reports transcript activity, a slash command left in the box is `verified: false`, queue-add uses the queue key and confirms a new entry, queue-add without an entry is `queue_not_confirmed`, a wait on a turn without reply is `no_reply`.
 
 Not verified: all four fixes use a mocked key layer in tests and have not been run against the live Claude Desktop window.
+
+### v1.4.0 (2026-12-09): fixes from the fourth review
+
+The fourth review (`REVIEW-1.3.0.md`) confirmed live that the v1.3.0 fixes work for a non-editable Browser page, for `chat slash context` / `chat compact`, and that `Cmd+Enter` queues a message. It found four further problems; all are addressed in v1.4.0.
+
+| | Count |
+|---|---|
+| Collected | 167 |
+| Passed | 165 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+
+New tests (`TestReview130`): a field in a Browser page stops before paste, focus is checked again before Enter, Claude's own page or an unknown page goes ahead, the hint names a command that exists, unrelated transcript growth is not verification, a queued message not seen in the files is `unknown` and not an error.
+
+Not verified: the page-address check uses a mocked accessibility layer in tests and has not been run against the live window.

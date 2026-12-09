@@ -116,24 +116,46 @@ def _require_frontmost(backend, action: str) -> bool | None:
 
 # Roles that mean "the page itself has focus, not a field in it": typed text would be lost.
 NOT_A_TEXT_FIELD = {"AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"}
+# Claude Desktop's own interface is served from these hosts. A focused field on any other web page
+# belongs to a page shown in the Browser pane.
+APP_HOSTS = ("claude.ai", "claude.com")
+
+
+def _foreign_page(url: str | None) -> bool:
+    """True when the focused control sits in a web page that is not Claude's own interface."""
+    if not url:
+        return False
+    from urllib.parse import urlparse
+    parts = urlparse(url)
+    if parts.scheme not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").lower()
+    return not any(host == h or host.endswith("." + h) for h in APP_HOSTS)
 
 
 def _require_text_focus(backend, action: str) -> str | None:
-    """Stop before pasting when keyboard focus is known to be on a page, not on a text field.
+    """Stop before typing when keyboard focus is known to be somewhere other than Claude's own text fields:
+    on a page (no field), or in a field of a web page shown in the Browser pane.
 
     None means the OS could not say; the caller still verifies delivery afterwards.
     """
     if os.environ.get(ENV_SKIP_FOCUS_CHECK, "") == "1":
         return None
-    role = backend.focused_role()
-    if role in NOT_A_TEXT_FIELD:
+
+    def bad(ctx):
+        return ctx.get("role") in NOT_A_TEXT_FIELD or _foreign_page(ctx.get("page_url"))
+    ctx = backend.focused_context()
+    if bad(ctx):
         time.sleep(0.5)  # the focus shortcut may still be landing
-        role = backend.focused_role()
-    if role in NOT_A_TEXT_FIELD:
+        ctx = backend.focused_context()
+    if bad(ctx):
+        role = ctx.get("role")
+        where = (f"in a field of a web page in the Browser pane ({role})" if _foreign_page(ctx.get("page_url"))
+                 else f"on a page ({role})")
         raise CliError("composer_not_focused",
-                       f"'{action}' stopped before typing: keyboard focus is on a page ({role}), not on the message box. "
-                       "No text was pasted and nothing was sent.",
-                       hint="This happens when a page inside the Browser pane holds focus. Close the Browser pane "
-                            "('browser toggle') or click the message box once, then retry.",
-                       os_name=backend.name, details={"focused_role": role})
-    return role
+                       f"'{action}' stopped: keyboard focus is {where}, not on the message box. "
+                       "Nothing further was typed and nothing was sent.",
+                       hint="A page inside the Browser pane holds focus. Close the Browser pane "
+                            "('browser pane' toggles it) or click the message box once, then retry.",
+                       os_name=backend.name, details={"focused_role": role, "in_browser_page": _foreign_page(ctx.get("page_url"))})
+    return ctx.get("role")

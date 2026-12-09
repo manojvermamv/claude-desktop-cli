@@ -256,7 +256,11 @@ class PlatformBackend:
 
     def focused_role(self) -> str | None:
         """Role of the control that has keyboard focus, when this OS can tell. None means unknown."""
-        return None
+        return self.focused_context().get("role")
+
+    def focused_context(self) -> dict:
+        """{"role", "page_url"} of the focused control; both None where the OS cannot tell."""
+        return {"role": None, "page_url": None}
 
     def _ui_error(self, exc: Exception) -> CliError:
         """Turn an exception from the input library into a coded error (keeps the JSON envelope)."""

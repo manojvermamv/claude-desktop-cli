@@ -35,13 +35,14 @@ Needs Python 3.10+, Claude Desktop's local data, `git` for diffs, `gh` for pull 
    (`ui_failsafe`). `chat send` also checks that the exact prompt was recorded and fails with
    `prompt_not_delivered` otherwise; read `error.details.recorded_instead` and tell the user. Do not
    blindly retry a failed send: look at the session first. Other UI commands return `"verified": null`.
-9. Before typing, the CLI presses the app's "Focus the message box" shortcut and, on macOS, stops
-   with `composer_not_focused` when a page in the Browser pane still has focus (close the Browser pane,
-   then retry). It cannot tell the message box from another text field: if `chat send` fails with
-   `prompt_not_delivered`, stop and tell the user. Never combine `--wait` with `--no-verify`.
-   `chat send --wait` fails with `no_reply` when the turn ended without an answer. `chat queue-add`
-   fails with `queue_not_confirmed` when the message is not in the queue. `chat slash` and
-   `chat compact` report `verified: false` when the transcript shows no activity: look at the app.
+9. Before typing and before Enter, the CLI (macOS) checks keyboard focus and stops with
+   `composer_not_focused` when a page or a field of a web page in the Browser pane has it (close the
+   Browser pane with `browser pane`, then retry). If `chat send` fails with `prompt_not_delivered`,
+   stop and tell the user. Never combine `--wait` with `--no-verify`. `chat send --wait` fails with
+   `no_reply` when the turn ended without an answer. `chat queue-add` returns `verified: null`,
+   `delivered: "unknown"` when the files do not show the message: the app may still hold it, so do
+   NOT send it again before looking. `chat slash` / `chat compact` are confirmed only when
+   `verified` is true (`command_recorded`).
 10. In `approvals list`, only `pending` entries with `state: awaiting_approval` are waiting on a person.
    `unresolved` entries belong to sessions that are archived, not running or idle.
 
