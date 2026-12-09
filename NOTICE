@@ -1,0 +1,10 @@
+cli-anything-claude-desktop
+Licensed under the MIT License (see LICENSE).
+
+Third-party code
+----------------
+claude-desktop/agent-harness/cli_anything/claude_desktop/utils/repl_skin.py
+is copied from CLI-Anything (https://github.com/HKUDS/CLI-Anything),
+which is licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0
+That file stays under the Apache License 2.0.

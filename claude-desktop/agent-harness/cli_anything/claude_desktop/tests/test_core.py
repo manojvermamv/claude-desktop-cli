@@ -1,0 +1,694 @@
+"""Unit tests: synthetic data only. No Claude Desktop, no display. Runs on all three OSes."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+
+import click
+import pytest
+from click.testing import CliRunner
+
+from cli_anything.claude_desktop.claude_desktop_cli import cli
+from cli_anything.claude_desktop.core import export as export_mod
+from cli_anything.claude_desktop.core import gitops, project, shortcuts, store, transcript, ui
+from cli_anything.claude_desktop.core.errors import CliError
+from cli_anything.claude_desktop.core.session import Session, _locked_save_json
+from cli_anything.claude_desktop.plat import get_backend, make_backend
+from cli_anything.claude_desktop.tests.conftest import C1, S1, S2, S3
+
+OSES = ("macos", "windows", "linux")
+
+
+def run_cli(*args):
+    result = CliRunner().invoke(cli, list(args), catch_exceptions=False)
+    return result
+
+
+def run_json(*args):
+    result = run_cli("--json", *args)
+    return result.exit_code, json.loads(result.output)
+
+
+# ------------------------------------------------------------------ platform
+class TestPlatform:
+    @pytest.mark.parametrize("combo,win", [
+        ("cmd+n", "ctrl+n"), ("cmd+shift+d", "ctrl+shift+d"), ("cmd+option+1", "alt+1"),
+        ("cmd+ctrl+w", "ctrl+alt+w"), ("ctrl+`", "ctrl+`"), ("ctrl+tab", "ctrl+tab"), ("esc", "esc"),
+        ("cmd+;", "ctrl+;"), ("cmd+\\", "ctrl+\\"),
+    ])
+    def test_translate_combo(self, combo, win):
+        assert make_backend("macos").translate_combo(combo) == combo
+        assert make_backend("windows").translate_combo(combo) == win
+        assert make_backend("linux").translate_combo(combo) == win
+
+    def test_primary_modifier(self):
+        assert make_backend("macos").primary_modifier == "cmd"
+        assert make_backend("windows").primary_modifier == "ctrl"
+        assert make_backend("linux").primary_modifier == "ctrl"
+
+    def test_unknown_os_fails_clearly(self):
+        with pytest.raises(CliError) as exc:
+            make_backend("plan9")
+        assert exc.value.code == "unsupported_os" and "plan9" in exc.value.message
+
+    def test_macos_paths(self, monkeypatch):
+        monkeypatch.delenv("CLAUDE_DESKTOP_DATA_DIR", raising=False)
+        b = make_backend("macos")
+        assert b.data_dir_candidates()[0].parts[-3:] == ("Library", "Application Support", "Claude")
+        assert b.logs_dir_candidates()[0].parts[-3:] == ("Library", "Logs", "Claude")
+
+    def test_windows_paths_use_appdata(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+        b = make_backend("windows")
+        cands = b.data_dir_candidates()
+        assert cands[0] == tmp_path / "Roaming" / "Claude"
+        assert any("Packages" in str(c) for c in cands)
+        assert b.logs_dir_candidates()[0] == tmp_path / "Roaming" / "Claude" / "logs"
+
+    def test_linux_paths_use_xdg(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        assert make_backend("linux").data_dir_candidates()[0] == tmp_path / "cfg" / "Claude"
+        monkeypatch.delenv("XDG_CONFIG_HOME")
+        assert make_backend("linux").data_dir_candidates()[0].parts[-2:] == (".config", "Claude")
+
+    def test_env_overrides(self, fake_env):
+        b = get_backend()
+        assert b.data_dir() == fake_env["data"]
+        assert b.claude_home() == fake_env["home"]
+        assert b.logs_dir() == fake_env["logs"]
+
+    @pytest.mark.parametrize("name", OSES)
+    def test_describe_same_keys_everywhere(self, fake_env, name):
+        keys = set(make_backend(name).describe().keys())
+        assert keys == set(make_backend("macos").describe().keys())
+
+    def test_linux_wayland_without_x_is_unsupported(self, monkeypatch):
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        assert "Wayland" in make_backend("linux").ui_unsupported_reason()
+
+    def test_linux_no_display_is_unsupported(self, monkeypatch):
+        for k in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE"):
+            monkeypatch.delenv(k, raising=False)
+        assert "DISPLAY" in make_backend("linux").ui_unsupported_reason()
+
+    def test_linux_x11_supported(self, monkeypatch):
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+        monkeypatch.setenv("DISPLAY", ":0")
+        assert make_backend("linux").ui_unsupported_reason() is None
+
+    def test_windows_clipboard_newlines(self):
+        b = make_backend("windows")
+        assert b.clipboard_encode("a\nb") == "a\r\nb"
+        assert b.clipboard_decode("a\r\nb\r\n") == "a\nb"
+
+    def test_linux_is_marked_beta(self):
+        assert "beta" in make_backend("linux").official_build_note.lower()
+
+    def test_require_app_error_names_os(self, monkeypatch):
+        b = make_backend("linux")
+        monkeypatch.setattr(b, "app_install_candidates", lambda: [Path("/nonexistent/claude")])
+        with pytest.raises(CliError) as exc:
+            b.require_app()
+        assert exc.value.code == "app_not_installed" and "Linux" in exc.value.message
+
+
+# --------------------------------------------------------------------- store
+class TestStore:
+    def test_list_hides_archived_by_default(self, fake_env):
+        assert {r["id"] for r in store.list_sessions()} == {S1, S2}
+        assert {r["id"] for r in store.list_sessions(include_archived=True)} == {S1, S2, S3}
+        assert [r["id"] for r in store.list_sessions(only_archived=True)] == [S3]
+
+    def test_sort_recency_and_name(self, fake_env):
+        assert [r["id"] for r in store.list_sessions()] == [S2, S1]
+        assert [r["id"] for r in store.list_sessions(ascending=True)] == [S1, S2]
+        assert [r["title"] for r in store.list_sessions(sort="name")] == ["Cleanup build", "Hello function"]
+
+    def test_filter_query_project_status_pinned(self, fake_env):
+        assert [r["id"] for r in store.list_sessions(query="hello")] == [S1]
+        assert [r["id"] for r in store.list_sessions(project="beta")] == [S2]
+        assert [r["id"] for r in store.list_sessions(status="needs_input")] == [S2]
+        assert [r["id"] for r in store.list_sessions(pinned=True)] == [S1]
+        assert [r["id"] for r in store.list_sessions(status="archived", include_archived=True)] == [S3]
+
+    def test_bad_filters_fail(self, fake_env):
+        for kwargs in ({"status": "nope"}, {"sort": "nope"}):
+            with pytest.raises(CliError):
+                store.list_sessions(**kwargs)
+        with pytest.raises(CliError):
+            store.group_sessions([], "nope")
+
+    def test_group_by_project(self, fake_env):
+        groups = store.group_sessions(store.list_sessions(include_archived=True), "project")
+        assert set(groups) == {"alpha", "beta"} and len(groups["alpha"]) == 2
+
+    def test_find_record_forms(self, fake_env):
+        assert store.find_record(S1)["sessionId"] == S1
+        assert store.find_record("11111111")["sessionId"] == S1
+        assert store.find_record("Cleanup")["sessionId"] == S2
+        assert store.find_record("latest")["sessionId"] == S2
+        assert store.find_record(C1)["sessionId"] == S1
+
+    def test_find_record_errors(self, fake_env):
+        with pytest.raises(CliError) as exc:
+            store.find_record("zzzz-not-there")
+        assert exc.value.code == "session_not_found"
+        with pytest.raises(CliError) as exc:
+            store.find_record("o")  # matches several titles
+        assert exc.value.code == "ambiguous_session"
+
+    def test_status_values(self, fake_env):
+        by_id = {r["id"]: r for r in store.list_sessions(include_archived=True)}
+        assert by_id[S1]["status"] == "idle" and by_id[S2]["status"] == "needs_input" and by_id[S3]["status"] == "archived"
+        assert by_id[S2]["live"] and by_id[S2]["pid"] == 4242 and not by_id[S1]["live"]
+
+    def test_working_status_from_process(self, fake_env):
+        rec = dict(store.find_record(S1), postTurnSummary={})
+        assert store._status(rec, {"status": "busy"}) == "working"
+        assert store._status(rec, {"status": "busy"}, pending_tool=True) == "needs_input"
+        assert store._status(dict(rec, interruptedAwaitingPerson={"x": 1}), None) == "needs_input"
+
+    def test_detail_and_link(self, fake_env):
+        d = store.session_detail(store.find_record(S1))
+        assert d["link"] == f"claude://claude.ai/epitaxy/{S1}"
+        assert d["transcripts"] and d["transcripts"][0].endswith(f"{C1}.jsonl")
+        assert d["connectors"] == [{"name": "Docs", "url": "https://example.com/mcp", "tools": 2}]
+
+    def test_prefs_presets_sections_window(self, fake_env):
+        assert store.pinned_ids() == [S1]
+        assert store.presets()[0]["name"] == "alpha"
+        assert store.sections()[0]["id"] == "pinned"
+        assert store.window_state()["bounds"]["width"] == 1200
+        assert store.scheduled_tasks()[0]["name"] == "Nightly"
+        assert store.deleted_ids() == ["dddddddd-0000-4000-8000-00000000000d"]
+
+    def test_credential_file_is_refused(self, fake_env):
+        with pytest.raises(CliError) as exc:
+            store.read_json(fake_env["data"] / "config.json")
+        assert exc.value.code == "forbidden_file"
+
+    def test_no_data_folder(self, fake_env, monkeypatch, tmp_path):
+        monkeypatch.setenv("CLAUDE_DESKTOP_DATA_DIR", str(tmp_path / "missing"))
+        with pytest.raises(CliError) as exc:
+            store.list_sessions()
+        assert exc.value.code == "no_session_data"
+
+    def test_iso(self):
+        assert store.iso(0) is None and store.iso(1767261600000) == "2026-01-01T10:00:00Z"
+
+
+# ---------------------------------------------------------------- transcript
+@pytest.fixture()
+def conv(fake_env):
+    return transcript.Conversation(transcript.read_records(store.session_transcripts(store.find_record(S1))))
+
+
+class TestTranscript:
+    def test_order_and_roles(self, conv):
+        
+        assert [m["role"] for m in conv.messages] == ["user", "assistant", "user", "assistant", "assistant", "assistant", "assistant", "user", "assistant"]
+        assert [m["index"] for m in conv.messages] == list(range(1, 10))
+        assert [m["turn"] for m in conv.messages] == [1, 1, 2, 2, 2, 2, 2, 3, 3]
+
+    def test_split_assistant_records_are_merged(self, conv):
+        first = conv.messages[1]
+        assert first["thinking"] == ["Simple function."] and first["text"].startswith("Here it is:")
+        assert first["uuids"] == ["a1", "a1b"]
+
+    def test_sidechain_and_half_line_ignored(self, conv):
+        assert all("sidechain text" not in m["text"] for m in conv.messages)
+
+    def test_tool_results_linked(self, conv):
+        bash = conv.tool_call(2)
+        assert bash["name"] == "Bash" and bash["result"] == "3 passed in 0.01s" and bash["done"]
+        assert bash["decision"]["source"] == "user_temporary"
+        assert conv.tool_call("t4")["input"]["url"] == "https://example.com/docs"
+
+    def test_message_refs(self, conv):
+        assert conv.message("last")["index"] == 9 and conv.message(-1)["index"] == 9
+        assert conv.message("last-user")["text"].startswith("Unicode")
+        assert conv.message("u2")["index"] == 3 and conv.message("a1b")["index"] == 2
+        for bad in (0, 99, "nope"):
+            with pytest.raises(CliError):
+                conv.message(bad)
+        with pytest.raises(CliError):
+            conv.tool_call(99)
+
+    def test_code_blocks(self, conv):
+        blocks = conv.code_blocks()
+        assert [b["language"] for b in blocks] == ["python", "bash"]
+        assert blocks[0]["code"] == 'def hello():\n    return "hello"'
+        assert conv.code_blocks(conv.message(2))[0]["message_index"] == 2
+
+    def test_search(self, conv):
+        assert [h["message_index"] for h in conv.search("docs page")] == [3, 7]
+        assert conv.search("PYTEST -Q", include_tools=True)
+        assert conv.search(r"caf.", regex=True)
+        with pytest.raises(CliError):
+            conv.search("(", regex=True)
+
+    def test_queue(self, conv):
+        q = conv.queue()
+        assert [w["content"] for w in q["waiting"]] == ["queued while busy"] and len(q["history"]) == 3
+
+    def test_todos_follow_advance(self, conv):
+        t = conv.todos()
+        assert [i["status"] for i in t["items"]] == ["completed", "in_progress"] and t["done"] == 1 and t["total"] == 2
+
+    def test_usage(self, conv):
+        u = conv.usage()
+        assert u["cost_usd"] == 0.42 and u["tokens"]["input"] == 30 and u["context_tokens"] == 110
+
+    def test_commands_browser_checkpoints_titles(self, conv):
+        assert conv.commands()[0]["command"] == "pytest -q" and conv.commands()[0]["output"] == "3 passed in 0.01s"
+        assert conv.browser()[0]["url"] == "https://example.com/docs" and conv.browser()[0]["action"] == "navigate"
+        assert conv.checkpoints() == [{"message_id": "u2", "files": 1, "at": "2026-01-01T10:00:10Z"}]
+        assert conv.titles() == ["Hello function"]
+        assert conv.plan() is None
+
+    def test_pending_tool_calls(self, fake_env):
+        c = transcript.Conversation(transcript.read_records(store.session_transcripts(store.find_record(S2))))
+        assert [p["name"] for p in c.pending_tool_calls()] == ["Bash"]
+        assert c.pending_tool_calls()[0]["input"]["command"] == "rm -rf build"
+
+    def test_empty_transcript(self, fake_env):
+        c = transcript.Conversation(transcript.read_records(store.session_transcripts(store.find_record(S3))))
+        assert c.messages == [] and c.todos()["total"] == 0
+        with pytest.raises(CliError):
+            c.message("last")
+
+    def test_public_shapes(self, conv):
+        m = transcript.public_message(conv.message(2), thinking=True, max_chars=5)
+        assert m["text"] == "Here " and m["truncated"] and m["thinking"] == ["Simple function."]
+        assert set(transcript.public_tool(conv.tool_call(2), full=True)) >= {"input", "result", "decision", "summary"}
+        assert transcript.tool_summary(conv.tool_call(2)) == "Run the test suite"
+
+    def test_markdown_has_every_prompt_in_order(self, conv):
+        md = transcript.render_markdown(conv, "T")
+        pos = [md.index(p) for p in ("Write a hello function", "Run the tests", "Unicode check")]
+        assert pos == sorted(pos) and "Tool `Bash` (done)" in md and "café ✓ 日本語" in md
+
+
+# ----------------------------------------------------------------------- git
+@pytest.fixture()
+def repo(fake_env):
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+    cwd = fake_env["proj_a"]
+    def g(*a):
+        subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+    g("init", "-q", "-b", "main")
+    g("config", "user.email", "t@example.com")
+    g("config", "user.name", "T")
+    g("config", "core.autocrlf", "false")
+    g("add", "-A")
+    g("commit", "-q", "-m", "init")
+    return cwd
+
+
+class TestGit:
+    def test_clean_status(self, repo):
+        s = gitops.status(repo)
+        assert s["branch"] == "main" and s["clean"] and gitops.changed_files(repo) == []
+
+    def test_changes_and_diff(self, repo):
+        (repo / "a.py").write_text("def hello():\n    return 'hi there'\n", encoding="utf-8")
+        (repo / "new.txt").write_text("one\ntwo\n", encoding="utf-8")
+        files = {f["path"]: f for f in gitops.changed_files(repo, "uncommitted")}
+        assert files["a.py"]["added"] == 1 and files["a.py"]["removed"] == 1
+        assert files["new.txt"]["untracked"] and files["new.txt"]["added"] == 2
+        d = gitops.diff(repo, "uncommitted")
+        assert "+    return 'hi there'" in d and "-    return 'hello'" in d and "+two" in d
+        assert "new.txt" not in gitops.diff(repo, "uncommitted", path="a.py")
+        assert not gitops.status(repo)["clean"]
+
+    def test_discard_keeps_untracked(self, repo):
+        (repo / "a.py").write_text("changed\n", encoding="utf-8")
+        (repo / "new.txt").write_text("x\n", encoding="utf-8")
+        assert gitops.discard(repo, ["a.py", "new.txt"]) == ["a.py"]
+        assert "hello" in (repo / "a.py").read_text(encoding="utf-8") and (repo / "new.txt").exists()
+
+    def test_commit_log_branches(self, repo):
+        with pytest.raises(CliError) as exc:
+            gitops.commit(repo, "nothing", add_all=True)
+        assert exc.value.code == "nothing_to_commit"
+        (repo / "c.txt").write_text("c\n", encoding="utf-8")
+        out = gitops.commit(repo, "add c", add_all=True)
+        assert len(out["sha"]) == 40 and gitops.log(repo, 1)[0]["subject"] == "add c"
+        assert gitops.branches(repo) == {"current": "main", "branches": ["main"]}
+        assert gitops.worktrees(repo)[0]["branch"] == "main"
+        assert "c.txt" in gitops.diff(repo, out["sha"])
+
+    def test_not_a_repo(self, fake_env):
+        if not shutil.which("git"):
+            pytest.skip("git is not installed")
+        with pytest.raises(CliError) as exc:
+            gitops.status(fake_env["proj_b"])
+        assert exc.value.code == "not_a_git_repo"
+
+    def test_missing_folder(self, tmp_path):
+        with pytest.raises(CliError):
+            gitops.git(tmp_path / "gone", "status")
+
+
+# -------------------------------------------------------------------- export
+class TestExport:
+    def test_markdown_text_json(self, fake_env, tmp_path):
+        rec = store.find_record(S1)
+        md = export_mod.export(rec, tmp_path / "t.md", "markdown")
+        assert md["file_size"] > 100 and md["messages"] == 9
+        raw = (tmp_path / "t.md").read_bytes()
+        assert b"\r\n" not in raw and "café".encode("utf-8") in raw
+        export_mod.export(rec, tmp_path / "t.txt", "text")
+        assert (tmp_path / "t.txt").read_text(encoding="utf-8").startswith("You:\nWrite a hello function")
+        export_mod.export(rec, tmp_path / "t.json", "json")
+        data = json.loads((tmp_path / "t.json").read_text(encoding="utf-8"))
+        assert len(data["messages"]) == 9 and data["session"]["id"] == S1
+
+    def test_zip_structure(self, fake_env, tmp_path):
+        out = export_mod.export(store.find_record(S1), tmp_path, "zip")
+        assert Path(out["output"]).read_bytes()[:2] == b"PK"
+        with zipfile.ZipFile(out["output"]) as zf:
+            assert "session.json" in zf.namelist() and f"transcript/{C1}.jsonl" in zf.namelist()
+            assert json.loads(zf.read("session.json"))["sessionId"] == S1
+
+    def test_refuses_overwrite_and_bad_format(self, fake_env, tmp_path):
+        rec = store.find_record(S1)
+        export_mod.export(rec, tmp_path / "x.md")
+        with pytest.raises(CliError) as exc:
+            export_mod.export(rec, tmp_path / "x.md")
+        assert exc.value.code == "file_exists"
+        export_mod.export(rec, tmp_path / "x.md", overwrite=True)
+        with pytest.raises(CliError):
+            export_mod.export(rec, tmp_path / "y.pdf", "pdf")
+
+
+# --------------------------------------------------------------- CLI state
+class TestSessionState:
+    def test_use_undo_redo_persist(self, fake_env):
+        s = Session()
+        s.use("a"); s.use("b"); s.use("b")
+        assert Session().current == "b" and len(Session().undo_stack) == 2
+        assert s.undo() == "a" and s.undo() is None and s.undo() is None
+        assert s.redo() == "a" and s.redo() == "b" and s.redo() == "b"
+        assert s.path.parent == fake_env["state"]
+
+    def test_locked_save_overwrites_cleanly(self, tmp_path):
+        p = tmp_path / "d" / "s.json"
+        _locked_save_json(p, {"a": "x" * 100})
+        _locked_save_json(p, {"a": 1})
+        assert json.loads(p.read_text(encoding="utf-8")) == {"a": 1}
+
+
+# ------------------------------------------------------------------- project
+class TestProject:
+    def test_list_projects(self, fake_env):
+        rows = {p["name"]: p for p in project.list_projects()}
+        assert rows["alpha"]["sessions"] == 2 and rows["alpha"]["archived"] == 1 and rows["beta"]["exists"]
+
+    def test_file_tree_uses_forward_slashes(self, fake_env):
+        paths = [e["path"] for e in project.file_tree(fake_env["proj_a"], depth=3)]
+        assert "sub/b.txt" in paths and ".claude/launch.json" in paths and paths.index("sub") < paths.index("a.py")
+        assert "sub/b.txt" not in [e["path"] for e in project.file_tree(fake_env["proj_a"], depth=1)]
+
+    def test_resolve_in_blocks_escape(self, fake_env):
+        assert project.resolve_in(fake_env["proj_a"], "sub/b.txt").name == "b.txt"
+        with pytest.raises(CliError) as exc:
+            project.resolve_in(fake_env["proj_a"], "../beta")
+        assert exc.value.code == "outside_project"
+        with pytest.raises(CliError):
+            project.resolve_in(fake_env["proj_a"], "nope.txt")
+
+    def test_info_and_launch(self, fake_env):
+        info = project.info(fake_env["proj_a"])
+        assert info["dev_servers"] == ["web"] and info["has_claude_md"] and not info["is_git_repo"]
+        (fake_env["proj_a"] / ".claude" / "launch.json").write_text("{bad", encoding="utf-8")
+        with pytest.raises(CliError):
+            project.read_launch(fake_env["proj_a"])
+
+
+# ------------------------------------------------------------------------ ui
+class FakeBackend:
+    def __init__(self, base):
+        self.base, self.calls = base, []
+        self.name, self.display_name, self.ui_permission_note = base.name, base.display_name, ""
+    def translate_combo(self, c): return self.base.translate_combo(c)
+    def require_app(self): self.calls.append(("require_app",))
+    def ui_unsupported_reason(self): return None
+    def send_keys(self, combo): self.calls.append(("keys", combo))
+    def paste_text(self, text): self.calls.append(("paste", text))
+    def open_url(self, url): self.calls.append(("url", url))
+    def focus_app(self): self.calls.append(("focus",))
+
+
+class TestUI:
+    @pytest.mark.parametrize("name,combo", [("macos", "cmd+;"), ("windows", "ctrl+;"), ("linux", "ctrl+;")])
+    def test_dry_run_translates_per_os(self, fake_env, force_os, name, combo):
+        force_os(name)
+        out = ui.perform("side-chat open", ui.open_session_steps(S1) + [ui.shortcut("side-chat")], dry_run=True)
+        assert out["executed"] is False and out["os"] == name
+        assert out["steps"][0] == {"do": "open_link", "url": f"claude://claude.ai/epitaxy/{S1}"}
+        assert out["steps"][-1] == {"do": "keys", "combo": combo}
+
+    def test_dry_run_env(self, fake_env, monkeypatch):
+        monkeypatch.setenv("CLI_ANYTHING_CLAUDE_DESKTOP_DRY_RUN", "1")
+        assert ui.perform("x", [("focus",)])["dry_run"] is True
+
+    def test_execution_order_against_fake_backend(self, fake_env, monkeypatch):
+        fake = FakeBackend(make_backend("windows"))
+        monkeypatch.setattr(ui, "get_backend", lambda: fake)
+        out = ui.perform("chat send", [("link", "claude://x"), ("paste", "hello"), ("keys", "enter"), ("keys", "cmd+shift+d")])
+        assert out["executed"] is True
+        assert fake.calls == [("require_app",), ("url", "claude://x"), ("paste", "hello"), ("keys", "enter"), ("keys", "ctrl+shift+d")]
+
+    def test_refuses_when_ui_unsupported(self, fake_env, monkeypatch):
+        fake = FakeBackend(make_backend("linux"))
+        fake.ui_unsupported_reason = lambda: "Wayland blocks synthetic input"
+        monkeypatch.setattr(ui, "get_backend", lambda: fake)
+        with pytest.raises(CliError) as exc:
+            ui.perform("chat stop", [("keys", "esc")])
+        assert exc.value.code == "ui_unsupported" and "Linux" in exc.value.message and "Wayland" in exc.value.message
+        assert ("keys", "esc") not in fake.calls
+
+    def test_unknown_step_and_shortcut(self, fake_env):
+        with pytest.raises(CliError):
+            ui.perform("x", [("teleport",)], dry_run=True)
+        with pytest.raises(CliError):
+            shortcuts.combo_for("nope")
+
+    def test_shortcut_table(self, fake_env, force_os):
+        force_os("windows")
+        rows = {r["name"]: r for r in shortcuts.table()}
+        assert rows["new-session"]["this_os"] == "ctrl+n" and rows["new-session"]["macos"] == "cmd+n"
+        assert rows["environment-3"]["this_os"] == "alt+3" and rows["toggle-terminal"]["this_os"] == "ctrl+`"
+
+
+# ----------------------------------------------------------------------- CLI
+def all_commands():
+    out = []
+    def walk(group, path):
+        for name, c in group.commands.items():
+            if isinstance(c, click.Group):
+                walk(c, path + [name])
+            else:
+                out.append((path + [name], c))
+    walk(cli, [])
+    return out
+
+
+class TestCLI:
+    def test_every_command_has_help_and_json(self):
+        cmds = all_commands()
+        assert len(cmds) >= 120
+        for path, c in cmds:
+            assert any(p.name == "as_json" for p in c.params), f"{' '.join(path)} lacks --json"
+            assert (c.help or "").strip(), f"{' '.join(path)} lacks help text"
+            res = run_cli(*path, "--help")
+            assert res.exit_code == 0 and "--json" in res.output, path
+
+    def test_group_per_area(self):
+        assert set(cli.commands) >= {"sessions", "chat", "side-chat", "approvals", "changes", "terminal", "browser",
+                                     "git", "tasks", "shortcuts", "files", "connectors", "notifications", "window",
+                                     "project", "app", "repl"}
+
+    def test_ui_commands_are_tagged(self):
+        tagged = {" ".join(p) for p, c in all_commands() if (c.help or "").startswith("[UI automation]")}
+        assert {"chat send", "chat stop", "side-chat open", "sessions new", "changes pane", "browser pane", "terminal pane"} <= tagged
+
+    def test_json_envelope(self, fake_env):
+        code, out = run_json("sessions", "list")
+        assert code == 0 and out["ok"] is True and out["command"] == "sessions list" and out["data"]["count"] == 2
+        code, out = run_json("sessions", "show", "-s", "nope-nope")
+        assert code == 1 and out["ok"] is False and out["error"]["code"] == "session_not_found" and out["error"]["os"]
+
+    def test_json_flag_after_command(self, fake_env):
+        res = run_cli("chat", "read", "-s", S1, "--json")
+        assert json.loads(res.output)["data"]["total"] == 9
+
+    def test_no_session_selected(self, fake_env):
+        code, out = run_json("chat", "read")
+        assert code == 1 and out["error"]["code"] == "no_session_selected"
+
+    def test_use_then_default_session(self, fake_env):
+        assert run_json("sessions", "use", "Hello")[1]["data"]["current"] == S1
+        assert run_json("chat", "read")[1]["data"]["total"] == 9
+        assert run_json("sessions", "current")[1]["data"]["current"] == S1
+
+    def test_scrolling(self, fake_env):
+        full = run_json("chat", "read", "-s", S1)[1]["data"]["messages"]
+        page1 = run_json("chat", "read", "-s", S1, "--limit", "4")[1]["data"]["messages"]
+        page2 = run_json("chat", "read", "-s", S1, "--offset", "4")[1]["data"]["messages"]
+        assert [m["index"] for m in page1 + page2] == [m["index"] for m in full] == list(range(1, 10))
+        rev = run_json("chat", "read", "-s", S1, "--reverse")[1]["data"]["messages"]
+        assert [m["index"] for m in rev] == list(range(9, 0, -1))
+        assert [m["index"] for m in run_json("chat", "read", "-s", S1, "--tail", "2")[1]["data"]["messages"]] == [8, 9]
+
+    def test_turns(self, fake_env):
+        turns = run_json("chat", "turns", "-s", S1)[1]["data"]["turns"]
+        assert [t["prompt"][:5] for t in turns] == ["Write", "Run t", "Unico"]
+        assert turns[1]["tool_calls"] == 4 and "Tests pass" in turns[1]["reply"] and turns[2]["finished"]
+
+    def test_verbose_view_expands_tools(self, fake_env):
+        normal = run_json("chat", "show", "5", "-s", S1, "--view", "normal")[1]["data"]
+        verbose = run_json("chat", "show", "5", "-s", S1)[1]["data"]
+        assert "result" not in normal["tool_calls"][0] and verbose["tool_calls"][0]["result"] == "3 passed in 0.01s"
+
+    def test_not_automatable_commands_fail_clearly(self, fake_env):
+        na = [(p, c) for p, c in all_commands() if (c.help or "").startswith("[not automatable]")]
+        assert len(na) >= 30
+        for path, _ in na:
+            code, out = run_json(*path, "-s", S1)
+            assert code == 3 and out["error"]["code"] == "not_automatable" and out["error"]["hint"], path
+
+    def test_human_only_commands_fail_clearly(self, fake_env):
+        for path in (["approvals", "approve"], ["approvals", "always-allow"], ["changes", "accept"]):
+            code, out = run_json(*path, "-s", S1)
+            assert code == 4 and out["error"]["code"] == "human_decision_required"
+        code, out = run_json("chat", "permission-mode", "-s", S1, "--item", "5")
+        assert code == 4
+
+    def test_confirmation_gates(self, fake_env):
+        for args in (["git", "push"], ["git", "pr-create", "--title", "x"], ["changes", "discard", "a.py"]):
+            code, out = run_json(*args, "-s", S1)
+            assert code == 2 and out["error"]["code"] == "confirmation_required", args
+
+    def test_ui_command_dry_run(self, fake_env):
+        code, out = run_json("--dry-run", "chat", "send", "-s", S1, "hello world")
+        assert code == 0 and out["data"]["executed"] is False
+        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "paste", "wait", "keys"]
+        code, out = run_json("--dry-run", "sessions", "new", "--prompt", "hi", "--environment", "2")
+        assert code == 0 and {"do": "paste", "text": "hi"} in out["data"]["steps"]
+        assert run_json("sessions", "new", "--folder", "/x")[0] == 3
+        assert run_json("--dry-run", "side-chat", "ask", "-s", S1, "why?")[1]["data"]["steps"][-1]["do"] == "keys"
+
+    def test_approvals_list_and_show(self, fake_env):
+        code, out = run_json("approvals", "list")
+        assert code == 0 and out["data"]["count"] == 1
+        p = out["data"]["pending"][0]
+        assert p["session"] == S2 and p["input"]["command"] == "rm -rf build" and p["waiting_seconds"] > 60
+        assert run_json("approvals", "show", "-s", S2)[1]["data"]["name"] == "Bash"
+        hist = run_json("approvals", "history", "-s", S1)[1]["data"]["decisions"]
+        assert hist[1]["source"] == "user_temporary" and hist[1]["reason"] == "once"
+        assert run_json("sessions", "status", "-s", S2)[1]["data"]["status"] == "needs_input"
+
+    def test_read_only_groups(self, fake_env):
+        assert run_json("terminal", "commands", "-s", S1)[1]["data"]["commands"][0]["command"] == "pytest -q"
+        assert run_json("terminal", "output", "-s", S1)[1]["data"]["output"] == "3 passed in 0.01s"
+        assert run_json("browser", "history", "-s", S1, "--urls")[1]["data"]["actions"][0]["url"] == "https://example.com/docs"
+        assert run_json("browser", "console", "--level", "error")[1]["data"]["lines"] == ["2026-01-01 10:00:03 [error] boom"]
+        assert run_json("browser", "dev-servers", "-s", S1)[1]["data"]["configurations"][0]["port"] == 3000
+        assert run_json("tasks", "todos", "-s", S1)[1]["data"]["done"] == 1
+        assert run_json("tasks", "scheduled")[1]["data"]["count"] == 1
+        assert run_json("connectors", "list", "-s", S1)[1]["data"]["servers_called"] == {"ccd_turn": 2, "Claude_Browser": 1}
+        assert run_json("notifications", "list")[1]["data"]["notifications"][0]["id"] == S2
+        assert run_json("chat", "queue", "-s", S1)[1]["data"]["waiting"][0]["content"] == "queued while busy"
+        assert run_json("chat", "find", "docs", "-s", S1)[1]["data"]["count"] == 2
+        assert run_json("sessions", "search", "hello function")[1]["data"]["sessions"][0]["id"] == S1
+        assert run_json("sessions", "lineage", "-s", S1)[1]["data"]["children"][0]["id"] == S3
+        assert run_json("files", "tree", "-s", S1)[1]["data"]["count"] >= 4
+        assert run_json("files", "read", "a.py", "-s", S1)[1]["data"]["content"].startswith("def hello")
+        assert run_json("files", "read", "../../x", "-s", S1)[0] == 1
+        assert run_json("project", "instructions", "-s", S1)[1]["data"]["content"].startswith("# Rules")
+        assert run_json("app", "logs", "--grep", "warn")[1]["data"]["lines"] == ["2026-01-01 10:00:01 [warn] slow"]
+        assert run_json("app", "logs", "--file", "nope.log")[1]["error"]["code"] == "log_not_found"
+        assert run_json("shortcuts", "list", "--area", "browser")[1]["data"]["count"] == 2
+        assert run_json("window", "state")[1]["data"]["last_primary_session"] == S1
+        assert run_json("sessions", "usage", "-s", S1)[1]["data"]["cost_usd"] == 0.42
+
+    def test_same_json_shape_on_every_os(self, fake_env, force_os):
+        def shape(v):
+            if isinstance(v, dict):
+                return {k: shape(x) for k, x in sorted(v.items())}
+            if isinstance(v, list):
+                return [shape(v[0])] if v else []
+            return type(v).__name__
+        calls = (["sessions", "list"], ["sessions", "show", "-s", S1], ["chat", "read", "-s", S1], ["chat", "turns", "-s", S1],
+                 ["approvals", "list"], ["tasks", "todos", "-s", S1], ["app", "paths"], ["shortcuts", "list"],
+                 ["--dry-run", "chat", "send", "-s", S1, "x"], ["sessions", "pin", "-s", S1], ["files", "tree", "-s", S1])
+        shapes = {}
+        for name in OSES:
+            force_os(name)
+            for args in calls:
+                code, out = run_json(*args)
+                assert out["os"] == name
+                out.pop("os")
+                if "error" in out:
+                    out["error"].pop("os")
+                shapes.setdefault(" ".join(args), []).append((code, json.dumps(shape(out), sort_keys=True)))
+        for key, seen in shapes.items():
+            assert len(set(seen)) == 1, f"shape differs across OSes for: {key}"
+
+    def test_ui_command_on_wayland_names_os_and_reason(self, fake_env, force_os, monkeypatch):
+        b = force_os("linux")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.setattr(type(b), "require_app", lambda self: Path("/usr/bin/claude-desktop"))
+        code, out = run_json("chat", "stop", "-s", S1)
+        assert code == 1 and out["error"]["code"] == "ui_unsupported" and out["error"]["os"] == "linux"
+        assert "Wayland" in out["error"]["message"]
+
+    def test_app_missing_error_names_os(self, fake_env, force_os, monkeypatch):
+        b = force_os("linux")
+        monkeypatch.setattr(type(b), "app_install_candidates", lambda self: [Path("/nonexistent/claude")])
+        code, out = run_json("app", "launch")
+        assert code == 1 and out["error"]["code"] == "app_not_installed" and "Linux" in out["error"]["message"]
+        info = run_json("app", "info")[1]["data"]
+        assert info["app_installed"] is False and "beta" in info["official_build_note"].lower()
+
+    def test_human_output_is_text(self, fake_env):
+        res = run_cli("sessions", "list")
+        assert res.exit_code == 0 and "Hello function" in res.output and not res.output.lstrip().startswith("{")
+
+
+def test_prompt_from_another_session_is_a_turn():
+    """A message another session sent is stored as a meta record with origin.kind == 'peer'."""
+    import json
+    from cli_anything.claude_desktop.core.transcript import Conversation
+    recs = [
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "first"}},
+        {"type": "assistant", "uuid": "a1", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "one"}]}},
+        {"type": "user", "uuid": "u2", "isMeta": True, "origin": {"kind": "peer", "from": "local_x", "body": "second"},
+         "message": {"role": "user", "content": "Another Claude session sent a message:\n<cross-session-message>second</cross-session-message>"}},
+        {"type": "assistant", "uuid": "a2", "message": {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "two"}]}},
+        {"type": "user", "uuid": "u3", "isMeta": True, "message": {"role": "user", "content": "hidden note"}},
+    ]
+    conv = Conversation(recs)
+    users = [m for m in conv.messages if m["role"] == "user"]
+    assert [m["text"] for m in users] == ["first", "second"] and users[1]["origin"] == "peer"
+
+
+def test_diff_outside_a_repo_is_a_clear_error(tmp_path):
+    from cli_anything.claude_desktop.core import gitops
+    from cli_anything.claude_desktop.core.errors import CliError
+    if not __import__("shutil").which("git"):
+        pytest.skip("git is not installed")
+    with pytest.raises(CliError) as err:
+        gitops.changed_files(tmp_path, "uncommitted")
+    assert err.value.code == "not_a_git_repo"

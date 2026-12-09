@@ -1,0 +1,38 @@
+name: cli-anything-claude-desktop
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        python: ["3.10", "3.12"]
+    defaults:
+      run:
+        working-directory: claude-desktop/agent-harness
+    env:
+      PYTHONUTF8: "1"
+      CLI_ANYTHING_FORCE_INSTALLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the package
+        run: python -m pip install -e ".[test]"
+      - name: Command is on PATH
+        run: cli-anything-claude-desktop --help
+      - name: JSON output works without the app
+        run: cli-anything-claude-desktop --json shortcuts list
+      # Tests marked real_app need Claude Desktop and its session data.
+      # Tests marked real_display send key presses to the app window.
+      # Tests marked needs_clipboard need a system clipboard (not present on headless runners).
+      - name: Tests that need no desktop app and no display
+        run: python -m pytest -v -m "not real_app and not real_display and not needs_clipboard"
