@@ -64,7 +64,7 @@ class TestCLISubprocess:
         assert proc.returncode == 0 and "sessions" in proc.stdout and "side-chat" in proc.stdout
 
     def test_version(self):
-        assert "1.1.0" in _run(["--version"]).stdout
+        assert "1.2.0" in _run(["--version"]).stdout
 
     def test_module_entry_point(self):
         proc = subprocess.run([sys.executable, "-m", "cli_anything.claude_desktop", "--help"],
@@ -127,7 +127,7 @@ class TestCLISubprocess:
 
     def test_ui_dry_run_never_touches_the_app(self, fake_env):
         code, out = _json(["--dry-run", "chat", "send", "-s", S1, "hello"], fake_env["env"])
-        assert code == 0 and out["data"]["executed"] is False and out["data"]["steps"][2] == {"do": "paste", "text": "hello"}
+        assert code == 0 and out["data"]["executed"] is False and {"do": "paste", "text": "hello"} in out["data"]["steps"]
 
     def test_error_envelope_and_exit_codes(self, fake_env):
         env = fake_env["env"]

@@ -19,6 +19,7 @@ SHORTCUTS: dict[str, tuple[str, str, str]] = {
     "switch-session-forward": ("ctrl+tab", "Switch between sessions (forward)", "sessions"),
     "switch-session-back": ("ctrl+shift+tab", "Switch between sessions (back)", "sessions"),
     "stop": ("esc", "Stop Claude's response", "chat"),
+    "focus-prompt": ("cmd+shift+h", "Focus the message box", "chat"),
     "send": ("enter", "Send prompt / add diff comment", "chat"),
     "accept-suggestion": ("tab", "Accept suggested prompt (empty prompt box)", "chat"),
     "toggle-diff": ("cmd+shift+d", "Toggle diff (Changes) pane", "changes"),

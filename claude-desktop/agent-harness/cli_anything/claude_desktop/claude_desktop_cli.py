@@ -116,7 +116,8 @@ def handle_error(command: str):
     return deco
 
 
-def cmd(group: click.Group, name: str, *, tag: str = "", session: bool = False, help: str = ""):
+def cmd(group: click.Group, name: str, *, tag: str = "", session: bool = False, help: str = "",
+        numeric: bool = False):
     """Register a command: adds --json (and -s/--session), the route tag, and error handling."""
     full = f"{group.name} {name}"
 
@@ -140,7 +141,10 @@ def cmd(group: click.Group, name: str, *, tag: str = "", session: bool = False, 
                                    help="Session id, id prefix, unique title text, or 'latest'.")(wrapper)
         else:
             wrapper = click.option("--session", "session_ref", default=None, hidden=True)(wrapper)
-        return group.command(name, help=f"{tag} {doc}".strip(), context_settings=CONTEXT)(wrapper)
+        # numeric: the command takes an index that may be negative ("-1" = last), so "-1" must not be
+        # parsed as an option.
+        settings = dict(CONTEXT, ignore_unknown_options=True) if numeric else CONTEXT
+        return group.command(name, help=f"{tag} {doc}".strip(), context_settings=settings)(wrapper)
 
     return deco
 
@@ -468,7 +472,7 @@ def sessions_new(prompt, env_n, model_item, folder, worktree, branch):
     if model_item:
         steps += [ui.shortcut("model-menu"), ("wait", 0.3), ui.shortcut(f"menu-item-{model_item}"), ("wait", 0.3)]
     if prompt:
-        steps += [("paste", prompt), ("wait", 0.2), ui.shortcut("send")]
+        steps += _send_steps(prompt)
     return ui.perform("sessions new", steps, dry_run=_state["dry_run"])
 
 
@@ -619,7 +623,7 @@ def chat_turns(max_chars):
     return {"count": len(rows), "turns": rows}, human
 
 
-@cmd(chat, "show", session=True)
+@cmd(chat, "show", session=True, numeric=True)
 @click.argument("message", default="last")
 @click.option("--view", type=click.Choice(["normal", "thinking", "verbose"]), default="verbose", show_default=True)
 def chat_show(message, view):
@@ -646,7 +650,7 @@ def chat_tools(name, pending):
     return {"count": len(rows), "tool_calls": rows}, _human(rows)
 
 
-@cmd(chat, "tool", session=True)
+@cmd(chat, "tool", session=True, numeric=True)
 @click.argument("ref")
 @click.option("--max-chars", default=0, help="Truncate the result (0 = full).")
 def chat_tool(ref, max_chars):
@@ -654,7 +658,7 @@ def chat_tool(ref, max_chars):
     return transcript.public_tool(_conv().tool_call(ref), full=True, max_chars=max_chars)
 
 
-@cmd(chat, "thinking", session=True)
+@cmd(chat, "thinking", session=True, numeric=True)
 @click.argument("message", default="last-assistant")
 def chat_thinking(message):
     """Thinking blocks of a message (Thinking view)."""
@@ -681,7 +685,7 @@ def chat_code_blocks(message):
     return {"count": len(rows), "code_blocks": rows}, _human([{k: (v if k != "code" else v[:60]) for k, v in r.items()} for r in rows])
 
 
-@cmd(chat, "copy-message", session=True)
+@cmd(chat, "copy-message", session=True, numeric=True)
 @click.argument("message", default="last-assistant")
 def chat_copy_message(message):
     """Copy one message's text to the clipboard (Copy message)."""
@@ -691,7 +695,7 @@ def chat_copy_message(message):
     return out
 
 
-@cmd(chat, "copy-code", session=True)
+@cmd(chat, "copy-code", session=True, numeric=True)
 @click.argument("block", type=int, default=-1)
 @click.option("--message", default=None, help="Count blocks inside this message only.")
 def chat_copy_code(block, message):
@@ -763,8 +767,15 @@ def chat_wait(timeout, after_index):
     return transcript.public_message(last)
 
 
-def _send_steps(text: str) -> list:
-    return [("paste", text), ("wait", 0.2), ui.shortcut("send")]
+def _send_steps(text: str, focus: bool = True) -> list:
+    """Type text into the message box and send it.
+
+    Opening a session does not move keyboard focus: if the Browser address bar or the Terminal
+    pane had it, a paste would land there. So the app's own "Focus the message box" shortcut is
+    pressed first. That is a mitigation, not proof; 'chat send' still verifies the transcript.
+    """
+    lead = [ui.shortcut("focus-prompt"), ("wait", 0.3)] if focus else []
+    return lead + [("paste", text), ("wait", 0.2), ui.shortcut("send")]
 
 
 def _find_prompt(rec: dict, text: str, after: int) -> dict | None:
@@ -776,12 +787,48 @@ def _find_prompt(rec: dict, text: str, after: int) -> dict | None:
     return None
 
 
-def _queued(rec: dict, text: str) -> bool:
-    want = text.strip()
-    try:
-        return any(want and want in json.dumps(q, ensure_ascii=False) for q in (_conv(rec).queue().get("waiting") or []))
-    except (AttributeError, TypeError):
-        return False
+def _queue_texts(rec: dict) -> list[str]:
+    """Text of every message waiting in the session's queue."""
+    out = []
+    for q in (_conv(rec).queue().get("waiting") or []):
+        c = q.get("content")
+        if isinstance(c, list):
+            c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict))
+        out.append(get_backend().normalize_newlines(str(c or "")).strip())
+    return out
+
+
+def _queued(rec: dict, text: str, queue_before: list[str]) -> bool:
+    """True only when a NEW queue entry holds exactly this text (not a substring, not an older entry)."""
+    want = get_backend().normalize_newlines(text).strip()
+    now = _queue_texts(rec)
+    return bool(want) and now.count(want) > queue_before.count(want)
+
+
+def _turn_reply(rec: dict, prompt_index: int):
+    """(finished, reply) for the turn that starts at prompt_index.
+
+    The turn is the run of messages after the prompt up to the next user message, so a later
+    turn's reply is never returned for this prompt.
+    """
+    conv = _conv(rec)
+    turn, closed = [], False
+    for m in conv.messages:
+        if m["index"] <= prompt_index:
+            continue
+        if m["role"] == "user":
+            closed = True
+            break
+        turn.append(m)
+    texts = [m for m in turn if m["role"] == "assistant" and m["text"]]
+    reply = texts[-1] if texts else None
+    if closed:
+        return True, reply
+    proc = store.live_processes().get(rec["sessionId"])
+    busy = bool(proc and proc.get("status") == "busy")
+    last = turn[-1] if turn else None
+    done = bool(reply and last is reply and not conv.pending_tool_calls() and not busy)
+    return done, reply
 
 
 def _misdelivery(rec: dict, text: str, after: int) -> dict:
@@ -818,51 +865,47 @@ def chat_send(text, wait_s, verify_timeout, no_verify):
     """
     if not text.strip():
         raise CliError("empty_prompt", "The prompt is empty.")
+    if no_verify and wait_s:  # checked before anything is sent, and in --dry-run too
+        raise CliError("usage_error", "--wait needs verification; remove --no-verify. Nothing was sent.", exit_code=2)
     rec = _rec()
     before = len(_conv(rec).messages)
+    queue_before = _queue_texts(rec)
     result = _ui("chat send", _send_steps(text))
-    if not result["executed"]:
-        return result
-    if no_verify:
-        if wait_s:
-            raise CliError("usage_error", "--wait needs verification; remove --no-verify.", exit_code=2)
+    if not result["executed"] or no_verify:
         return result
     prompt = store.wait_for(lambda: _find_prompt(rec, text, before), verify_timeout, 1.0)
     if prompt is None:
-        if _queued(rec, text):
+        if _queued(rec, text, queue_before):
             result.update(verified=True, delivered="queued",
                           note="Claude is busy; the app queued the prompt. It is not in the conversation yet.")
             if wait_s:
                 prompt = store.wait_for(lambda: _find_prompt(rec, text, before), wait_s, 1.5)
             if prompt is None:
                 if wait_s:
-                    raise CliError("timeout", f"The queued prompt did not start within {wait_s:.0f} seconds.", exit_code=5)
+                    raise CliError("timeout", f"The queued prompt did not start within {wait_s:g} seconds.",
+                                   exit_code=5, details={"delivered": "queued"})
                 return result
         else:
             detail = _misdelivery(rec, text, before)
             raise CliError(
                 "prompt_not_delivered",
                 f"Input was sent, but the exact prompt did not appear in session {rec['sessionId']} "
-                f"within {verify_timeout:.0f} seconds.",
-                hint="Look at the app before retrying: the keys may have gone to another field or session. "
-                     "See error.details for what was recorded.",
+                f"within {verify_timeout:g} seconds. Do not retry before looking at the app.",
+                hint="The keys may have gone to another field (for example the Browser address bar or the "
+                     "Terminal pane) or another session. See error.details for what was recorded.",
                 details=detail)
     result.update(verified=True, delivered="recorded", prompt_index=prompt["index"],
                   note="The exact prompt is in the session's transcript.")
     if wait_s:
         def replied():
-            conv = _conv(rec)
-            last = conv.messages[-1] if conv.messages else None
-            proc = store.live_processes().get(rec["sessionId"])
-            ok = (last and last["index"] > prompt["index"] and last["role"] == "assistant" and last["text"]
-                  and not conv.pending_tool_calls() and not (proc and proc.get("status") == "busy"))
-            return last if ok else None
-        last = store.wait_for(replied, wait_s, 1.5)
-        if last is None:
-            raise CliError("timeout", f"The prompt was delivered, but no finished reply came within {wait_s:.0f} seconds.",
+            done, reply = _turn_reply(rec, prompt["index"])
+            return (reply or True) if done else None
+        got = store.wait_for(replied, wait_s, 1.5)
+        if got is None:
+            raise CliError("timeout", f"The prompt was delivered, but no finished reply came within {wait_s:g} seconds.",
                            hint="Check 'sessions status'; the session may be waiting for an approval.",
                            exit_code=5, details={"delivered": True, "prompt_index": prompt["index"]})
-        result["reply"] = transcript.public_message(last)
+        result["reply"] = transcript.public_message(got) if isinstance(got, dict) else None
     return result
 
 
@@ -955,7 +998,7 @@ _simple_ui(side_chat, "close", "close-pane", "Close the focused side chat pane."
 @click.argument("text")
 def side_chat_ask(text):
     """Open a side chat and ask a question. The answer is not added to the main thread."""
-    return _ui("side-chat ask", [ui.shortcut("side-chat"), ("wait", 0.8)] + _send_steps(text))
+    return _ui("side-chat ask", [ui.shortcut("side-chat"), ("wait", 0.8)] + _send_steps(text, focus=False))
 
 
 @cmd(side_chat, "list", session=True)
@@ -977,6 +1020,9 @@ def side_chat_list():
 
 
 # ------------------------------------------------------------------ approvals
+WAITING_STATES = ("waiting", "blocked", "needs_input", "awaiting_input", "awaiting_approval")
+
+
 def _pending(rec: dict) -> list[dict]:
     conv = _conv(rec)
     proc = store.live_processes().get(rec["sessionId"])
@@ -987,12 +1033,15 @@ def _pending(rec: dict) -> list[dict]:
         d["session"] = rec["sessionId"]
         d["waiting_seconds"] = round(time.time() - store.session_transcripts(rec)[-1].stat().st_mtime, 1)
         d["process_status"] = proc.get("status") if proc else None
+        status = d["process_status"]
         if not live:
             d["state"] = "unresolved_session_not_live"  # abandoned or interrupted; nobody can approve it now
-        elif d["process_status"] == "waiting" or store.waiting_on_tool(rec):
-            d["state"] = "awaiting_approval"
+        elif status in WAITING_STATES:
+            d["state"] = "awaiting_approval"            # the session process itself says it is waiting
+        elif status == "busy":
+            d["state"] = "awaiting_approval" if store.waiting_on_tool(rec) else "running_or_unknown"
         else:
-            d["state"] = "running_or_unknown"
+            d["state"] = "unresolved_session_idle"      # process is idle: the call was abandoned, not pending
         out.append(d)
     return out
 
@@ -1002,7 +1051,7 @@ def _pending(rec: dict) -> list[dict]:
 def approvals_list(min_wait):
     """Tool calls that have no result yet in live sessions - the ones likely waiting on you.
 
-    Calls without a result in a session that is archived or not running are listed under
+    Calls without a result in a session that is archived, not running or idle are listed under
     'unresolved', not 'pending': no approval is possible there.
     """
     live = store.live_processes()
@@ -1012,15 +1061,15 @@ def approvals_list(min_wait):
     else:
         recs = [r for r in store.load_records() if r["sessionId"] in live and not r.get("isArchived")]
     found = [p for r in recs for p in _pending(r)]
-    rows = [p for p in found if p["state"] != "unresolved_session_not_live" and p["waiting_seconds"] >= min_wait]
-    unresolved = [p for p in found if p["state"] == "unresolved_session_not_live"]
+    rows = [p for p in found if not p["state"].startswith("unresolved") and p["waiting_seconds"] >= min_wait]
+    unresolved = [p for p in found if p["state"].startswith("unresolved")]
     return {"count": len(rows), "pending": rows, "unresolved": unresolved,
             "note": "state 'awaiting_approval' means the session process reports it is waiting, or it is in a manual "
                     "permission mode and has been idle on the call; 'running_or_unknown' may simply be running."}, \
         _human([{k: p[k] for k in ("session", "index", "name", "summary", "state", "waiting_seconds")} for p in rows])
 
 
-@cmd(approvals, "show", session=True)
+@cmd(approvals, "show", session=True, numeric=True)
 @click.argument("ref", default="-1")
 def approvals_show(ref):
     """Tool-call details for an approval request (input, result, decision)."""
@@ -1030,7 +1079,11 @@ def approvals_show(ref):
 @cmd(approvals, "history", session=True)
 @click.option("--limit", default=50, show_default=True)
 def approvals_history(limit):
-    """Past permission decisions recorded on tool results."""
+    """Past permission decisions recorded on tool results.
+
+    'source' is the app's raw value. It does not reliably tell "allowed once" from "always allow":
+    a review saw 'user_permanent' recorded for a request the user had allowed once.
+    """
     rows = [{"index": c["index"], "name": c["name"], "summary": transcript.tool_summary(c),
              "decision": (c["decision"] or {}).get("decision"), "source": (c["decision"] or {}).get("source"),
              "reason": (c["decision"] or {}).get("reasonType") or (c["decision"] or {}).get("grantScope"), "at": c["result_at"]}
@@ -1166,7 +1219,7 @@ def terminal_commands(limit, with_output):
     return {"count": len(rows), "commands": rows}, _human([{k: r[k] for k in ("index", "command", "done", "is_error")} for r in rows])
 
 
-@cmd(terminal, "output", session=True)
+@cmd(terminal, "output", session=True, numeric=True)
 @click.argument("index", type=int, default=-1)
 def terminal_output(index):
     """Output of one command (INDEX from 'terminal commands'; -1 is the last)."""
@@ -1417,7 +1470,7 @@ def shortcuts_press(name):
 
 @cmd(shortcuts_g, "show", tag=UI_TAG)
 def shortcuts_show():
-    """Open the app's own keyboard-shortcuts panel."""
+    """Open the app's own keyboard-shortcuts page (current app versions show it under Settings; nothing is changed)."""
     return _ui("shortcuts show", [ui.shortcut("show-shortcuts")], None)
 
 

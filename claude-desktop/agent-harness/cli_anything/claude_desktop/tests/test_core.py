@@ -585,7 +585,7 @@ class TestCLI:
     def test_ui_command_dry_run(self, fake_env):
         code, out = run_json("--dry-run", "chat", "send", "-s", S1, "hello world")
         assert code == 0 and out["data"]["executed"] is False
-        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "paste", "wait", "keys"]
+        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "keys", "wait", "paste", "wait", "keys"]
         code, out = run_json("--dry-run", "sessions", "new", "--prompt", "hi", "--environment", "2")
         assert code == 0 and {"do": "paste", "text": "hi"} in out["data"]["steps"]
         assert run_json("sessions", "new", "--folder", "/x")[0] == 3
@@ -873,3 +873,65 @@ class TestEnvelope:
         monkeypatch.setattr(type(b), "ui_permission_status", lambda self: {"granted": False, "detail": "no"})
         checks = {c["check"]: c for c in run_json("app", "doctor")[1]["data"]["checks"]}
         assert checks["ui_permission"]["ok"] is False and checks["ui_automation"]["ok"] is False
+
+
+# ------------------------------------------------- fixes from the v1.1.0 review
+class TestReview110:
+    def test_bad_flag_combination_is_rejected_before_sending(self, fake_env, monkeypatch):
+        sent = []
+        monkeypatch.setattr(cli_mod, "_ui", lambda *a, **k: sent.append(a) or {"executed": True})
+        code, out = run_json("chat", "send", "-s", S1, "hello", "--wait", "10", "--no-verify")
+        assert code == 2 and out["error"]["code"] == "usage_error" and sent == []
+        code, out = run_json("--dry-run", "chat", "send", "-s", S1, "hello", "--wait", "10", "--no-verify")
+        assert code == 2 and out["error"]["code"] == "usage_error"
+
+    def test_send_focuses_the_message_box_before_pasting(self, fake_env):
+        steps = run_json("--dry-run", "chat", "send", "-s", S1, "hello")[1]["data"]["steps"]
+        kinds = [(s["do"], s.get("combo") or s.get("text")) for s in steps if s["do"] in ("keys", "paste")]
+        assert kinds == [("keys", get_backend().translate_combo("cmd+shift+h")), ("paste", "hello"), ("keys", "enter")]
+
+    def test_side_chat_ask_does_not_move_focus_to_the_main_box(self, fake_env):
+        steps = run_json("--dry-run", "side-chat", "ask", "-s", S1, "why?")[1]["data"]["steps"]
+        assert get_backend().translate_combo("cmd+shift+h") not in [s.get("combo") for s in steps]
+
+    def _sent(self, monkeypatch, *records):
+        def fake_ui(action, steps, session_id="__current__"):
+            _append(S1, *records)
+            return {"action": action, "executed": True, "dry_run": False, "steps": [], "verified": None}
+        monkeypatch.setattr(cli_mod, "_ui", fake_ui)
+
+    def test_reply_belongs_to_the_prompts_own_turn(self, fake_env, monkeypatch):
+        """Two complete turns were recorded; the first prompt must get the first reply."""
+        self._sent(monkeypatch, _user("first question", "u-a"), _assistant("first answer", "a-a"),
+                   _user("second question", "u-b"), _assistant("second answer", "a-b"))
+        code, out = run_json("chat", "send", "-s", S1, "first question", "--wait", "1")
+        assert code == 0 and out["data"]["reply"]["text"] == "first answer"
+
+    def test_old_queue_entry_does_not_count_as_delivery(self, fake_env, monkeypatch):
+        _append(S1, {"type": "queue-operation", "operation": "enqueue", "content": "please go now",
+                     "timestamp": "2026-01-02T09:00:00Z"})
+        self._sent(monkeypatch)
+        code, out = run_json("chat", "send", "-s", S1, "go", "--verify-timeout", "0")
+        assert code == 1 and out["error"]["code"] == "prompt_not_delivered"
+
+    def test_new_exact_queue_entry_counts_as_queued(self, fake_env, monkeypatch):
+        self._sent(monkeypatch, {"type": "queue-operation", "operation": "enqueue", "content": "go",
+                                 "timestamp": "2026-01-02T09:00:00Z"})
+        code, out = run_json("chat", "send", "-s", S1, "go", "--verify-timeout", "0")
+        assert code == 0 and out["data"]["delivered"] == "queued" and out["data"]["verified"] is True
+
+    def test_stale_call_on_idle_process_is_unresolved(self, fake_env):
+        proc_file = next((fake_env["home"] / "sessions").glob("*.json"))
+        data = json.loads(proc_file.read_text(encoding="utf-8"))
+        data["status"] = "idle"
+        proc_file.write_text(json.dumps(data), encoding="utf-8")
+        code, out = run_json("approvals", "list", "-s", S2, "--min-wait", "0")
+        assert out["data"]["count"] == 0
+        assert [u["state"] for u in out["data"]["unresolved"]] == ["unresolved_session_idle"]
+        assert run_json("approvals", "list", "--min-wait", "0")[1]["data"]["count"] == 0
+
+    def test_negative_index_without_separator(self, fake_env):
+        assert run_json("terminal", "output", "-s", S1, "-1")[0] == 0
+        assert run_json("chat", "show", "-1", "-s", S1)[1]["data"]["index"] == 9
+        assert run_json("chat", "tool", "-1", "-s", S1)[0] == 0
+        assert run_cli("chat", "copy-code", "nope", "-s", S1).exit_code == 2  # bad values are still refused

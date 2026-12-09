@@ -277,3 +277,18 @@ An independent agent reviewed v1.0.0 on this machine with Accessibility permissi
 New tests (`TestUISafety`, `TestSendVerification`, `TestApprovalsScope`, `TestEnvelope`) cover: no keys without permission, no keys when another app is in front, fail-safe as a coded error, macOS key events carrying modifier flags, `prompt_not_delivered` when the wrong text is recorded (the exact failure from the review), timeout as exit 5, stale tool calls reported as unresolved, and the JSON envelope for unexpected exceptions.
 
 Not verified: the new macOS key path uses a mocked key layer in tests. It has not been re-run against the live Claude Desktop window.
+
+### v1.2.0 (2026-12-09): fixes from the second review
+
+The second review (`REVIEW-1.1.0.md`) confirmed live on macOS that v1.1.0's key fix works: `sessions switch`, `sessions new`, `chat send` with an exact Unicode prompt, `app focus`, `shortcuts show`, and the Changes, Terminal and Browser pane toggles all had the expected effect in the real app. It found five further problems; all are addressed in v1.2.0.
+
+| | Count |
+|---|---|
+| Collected | 149 |
+| Passed | 147 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+| CI subset | 136 passed |
+
+New tests (`TestReview110`): bad flag combination rejected before sending, focus shortcut pressed before paste (and not for the side chat), reply taken from the prompt's own turn, old queue entry not accepted, new exact queue entry accepted, stale call on an idle process reported as unresolved, negative index without `--`.
+
+Not verified: the "Focus the message box" step has not been run against the live window.

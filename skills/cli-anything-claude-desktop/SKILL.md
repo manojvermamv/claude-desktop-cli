@@ -35,8 +35,11 @@ Needs Python 3.10+, Claude Desktop's local data, `git` for diffs, `gh` for pull 
    (`ui_failsafe`). `chat send` also checks that the exact prompt was recorded and fails with
    `prompt_not_delivered` otherwise; read `error.details.recorded_instead` and tell the user. Do not
    blindly retry a failed send: look at the session first. Other UI commands return `"verified": null`.
-9. In `approvals list`, only `pending` entries with `state: awaiting_approval` are waiting on a person.
-   `unresolved` entries belong to sessions that are archived or not running.
+9. The CLI cannot see keyboard focus. Before typing it presses the app's "Focus the message box"
+   shortcut, but if `chat send` fails with `prompt_not_delivered` the text may have gone into the
+   Terminal pane or Browser address bar: stop and tell the user. Never combine `--wait` with `--no-verify`.
+10. In `approvals list`, only `pending` entries with `state: awaiting_approval` are waiting on a person.
+   `unresolved` entries belong to sessions that are archived, not running or idle.
 
 ## Common workflows
 

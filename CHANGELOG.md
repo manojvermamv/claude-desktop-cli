@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.0 - 2026-12-09
+
+Fixes for the findings of the second end-to-end review ([REVIEW-1.1.0.md](REVIEW-1.1.0.md)), which also confirmed
+live on macOS that the 1.1.0 key fix works (`Cmd+N`, `Cmd+V`, exact Unicode prompt delivery).
+
+### Fixed
+- **`chat send --wait N --no-verify` sent the prompt and then reported a usage error.** The combination is now
+  rejected before anything is sent, and in `--dry-run` too.
+- **A prompt could be typed into whichever field had focus** (Browser address bar, Terminal pane). Commands that type
+  into the message box now press the app's "Focus the message box" shortcut first. Not yet re-verified live.
+- **`chat send --wait` could return a later turn's reply.** The reply is now taken from the prompt's own turn.
+- **A queued prompt was "verified" by substring against any old queue entry.** It now needs a new entry with exactly
+  the same text.
+- **A stale tool call in an idle session was reported as awaiting approval.** It is now `unresolved_session_idle`.
+- **`-1` as an index needed `--`.** `terminal output -1`, `chat show -1`, `chat tool -1` and the other index
+  commands now accept it directly.
+
+### Changed
+- `shortcuts list` has a new entry, `focus-prompt`.
+- Help text notes that `shortcuts show` opens a page under Settings in current app versions, and that approval
+  history cannot tell "allowed once" from "always allow".
+- 8 more regression tests (147 passed, 2 skipped on macOS).
+
 ## 1.1.0 - 2026-12-09
 
 Fixes for the five findings of an independent end-to-end review of 1.0.0 ([REVIEW.md](REVIEW.md)).
