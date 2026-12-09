@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f)
 ![JSON](https://img.shields.io/badge/output---json%20everywhere-2ea44f)
-![Tests](https://img.shields.io/badge/tests-147%20passed%20on%20macOS-2ea44f)
+![Tests](https://img.shields.io/badge/tests-157%20passed%20on%20macOS-2ea44f)
 [![CI](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml)
 ![Status](https://img.shields.io/badge/status-early%20release-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -363,7 +363,7 @@ python -m pytest -m "not real_app and not real_display and not needs_clipboard" 
 CLI_ANYTHING_FORCE_INSTALLED=1 python -m pytest -v -s                             # full local run
 ```
 
-Latest result on macOS: **147 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
+Latest result on macOS: **157 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
 
 Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claude_desktop/tests/TEST.md).
 
@@ -371,8 +371,10 @@ Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claud
 
 ## Known limits
 
-- **UI automation is only partly proven live, and only on macOS.** Two independent reviews ([v1.0.0](REVIEW.md), [v1.1.0](REVIEW-1.1.0.md)) ran commands against the real app. In v1.1.0 these worked live: `sessions switch`, `sessions new`, `chat send` (exact Unicode prompt, verified), `app focus`, `shortcuts show`, and the Changes, Terminal and Browser pane toggles. The other key-press commands are dry-run only.
-- **Keyboard focus is not verified.** The CLI cannot see which field has focus. v1.2.0 presses the app's "Focus the message box" shortcut before typing, but that step has not been re-run live, and if it fails a prompt could be typed into the Terminal pane or the Browser address bar. `chat send` detects that afterwards (`prompt_not_delivered`); it cannot prevent it. Close the Terminal and Browser panes before automated sends if that matters to you.
+- **UI automation is only partly proven live, and only on macOS.** Three independent reviews ([v1.0.0](REVIEW.md), [v1.1.0](REVIEW-1.1.0.md), [v1.2.0](REVIEW-1.2.0.md)) ran commands against the real app. These worked live: `sessions switch`, `sessions new`, `sessions next/previous`, `chat send` (exact Unicode prompt, verified, also from Browser address bar, Terminal and Changes focus), `chat stop`, `chat mention`, `chat view-mode`, `side-chat open/close`, `browser select-element`, `window close-pane`, `app focus`, `shortcuts show`, the model and permission menus, and the Changes, Terminal and Browser pane toggles. The rest are dry-run only.
+- **Keyboard focus is checked only on macOS, and only partly.** Before typing, the CLI presses the app's "Focus the message box" shortcut, then (macOS) reads which control has focus and stops with `composer_not_focused` when a page in the Browser pane still holds it. It cannot tell the message box from another text field, and on Windows and Linux it cannot read focus at all. `chat send` and `chat queue-add` still verify the transcript afterwards.
+- **New in v1.3.0 and not yet run live:** the focus-role check, the double Enter for `chat slash` / `chat compact`, and the `Cmd+Enter` key of `chat queue-add`.
+- **`chat effort` did not open the effort menu** in the live check on app 18.57950.1. Treat it as not working there.
 - **`shortcuts show` opens a page under Settings** in current app versions. It changes nothing, but be aware of it.
 - **Approval history cannot tell "allowed once" from "always allow".** The app's stored value was `user_permanent` for a request that was allowed once.
 - **35 actions cannot be scripted** (retry, edit, rewind, fork, rename, archive, delete, attach and others). Their commands fail with a clear message.

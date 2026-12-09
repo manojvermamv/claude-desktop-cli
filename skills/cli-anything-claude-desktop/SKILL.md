@@ -35,9 +35,13 @@ Needs Python 3.10+, Claude Desktop's local data, `git` for diffs, `gh` for pull 
    (`ui_failsafe`). `chat send` also checks that the exact prompt was recorded and fails with
    `prompt_not_delivered` otherwise; read `error.details.recorded_instead` and tell the user. Do not
    blindly retry a failed send: look at the session first. Other UI commands return `"verified": null`.
-9. The CLI cannot see keyboard focus. Before typing it presses the app's "Focus the message box"
-   shortcut, but if `chat send` fails with `prompt_not_delivered` the text may have gone into the
-   Terminal pane or Browser address bar: stop and tell the user. Never combine `--wait` with `--no-verify`.
+9. Before typing, the CLI presses the app's "Focus the message box" shortcut and, on macOS, stops
+   with `composer_not_focused` when a page in the Browser pane still has focus (close the Browser pane,
+   then retry). It cannot tell the message box from another text field: if `chat send` fails with
+   `prompt_not_delivered`, stop and tell the user. Never combine `--wait` with `--no-verify`.
+   `chat send --wait` fails with `no_reply` when the turn ended without an answer. `chat queue-add`
+   fails with `queue_not_confirmed` when the message is not in the queue. `chat slash` and
+   `chat compact` report `verified: false` when the transcript shows no activity: look at the app.
 10. In `approvals list`, only `pending` entries with `state: awaiting_approval` are waiting on a person.
    `unresolved` entries belong to sessions that are archived, not running or idle.
 
@@ -122,7 +126,7 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 | `chat plan-mode` | UI | Open the permission mode menu so you can choose Plan. |
 | `chat prompts` | FILE | Index of your prompts (jump to next / previous prompt). |
 | `chat queue` | FILE | Messages queued while Claude was busy, and the queue history. |
-| `chat queue-add` | UI | Queue a message while Claude is working (same input as 'chat send'). |
+| `chat queue-add` | UI | Queue a message while Claude is working (the app's queue key), then confirm it was queued. |
 | `chat queue-remove` | N/A | Discard a queued message. |
 | `chat read` | FILE | Read the conversation in order (scroll with --offset/--limit/--tail/--reverse). |
 | `chat retry` | N/A | Retry a response. |

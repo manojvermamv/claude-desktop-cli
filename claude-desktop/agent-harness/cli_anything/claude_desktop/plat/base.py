@@ -19,6 +19,7 @@ ENV_DATA_DIR = "CLAUDE_DESKTOP_DATA_DIR"
 ENV_LOGS_DIR = "CLAUDE_DESKTOP_LOGS_DIR"
 ENV_CLAUDE_HOME = "CLAUDE_CONFIG_DIR"  # same variable Claude Code itself honours
 ENV_UI_DRY_RUN = "CLI_ANYTHING_CLAUDE_DESKTOP_DRY_RUN"
+ENV_SKIP_FOCUS_CHECK = "CLI_ANYTHING_CLAUDE_DESKTOP_SKIP_FOCUS_CHECK"
 
 APP_NAME = "Claude"
 DOWNLOAD_URL = "https://claude.com/download"
@@ -251,6 +252,10 @@ class PlatformBackend:
 
     def frontmost_is_claude(self) -> bool | None:
         """True / False when the OS can say whether Claude Desktop is the frontmost app, else None."""
+        return None
+
+    def focused_role(self) -> str | None:
+        """Role of the control that has keyboard focus, when this OS can tell. None means unknown."""
         return None
 
     def _ui_error(self, exc: Exception) -> CliError:

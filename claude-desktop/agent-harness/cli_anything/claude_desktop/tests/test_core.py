@@ -441,7 +441,8 @@ class FakeBackend:
         self.name, self.display_name, self.ui_permission_note = base.name, base.display_name, ""
     def translate_combo(self, c): return self.base.translate_combo(c)
     def require_app(self): self.calls.append(("require_app",))
-    granted, front = True, True
+    granted, front, role = True, True, "AXTextArea"
+    def focused_role(self): return self.role
     def ui_unsupported_reason(self): return None
     def ui_permission_status(self): return {"granted": self.granted, "detail": "fake"}
     def frontmost_is_claude(self): return self.front
@@ -585,7 +586,7 @@ class TestCLI:
     def test_ui_command_dry_run(self, fake_env):
         code, out = run_json("--dry-run", "chat", "send", "-s", S1, "hello world")
         assert code == 0 and out["data"]["executed"] is False
-        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "keys", "wait", "paste", "wait", "keys"]
+        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "keys", "wait", "check_text_focus", "paste", "wait", "keys"]
         code, out = run_json("--dry-run", "sessions", "new", "--prompt", "hi", "--environment", "2")
         assert code == 0 and {"do": "paste", "text": "hi"} in out["data"]["steps"]
         assert run_json("sessions", "new", "--folder", "/x")[0] == 3
@@ -935,3 +936,70 @@ class TestReview110:
         assert run_json("chat", "show", "-1", "-s", S1)[1]["data"]["index"] == 9
         assert run_json("chat", "tool", "-1", "-s", S1)[0] == 0
         assert run_cli("chat", "copy-code", "nope", "-s", S1).exit_code == 2  # bad values are still refused
+
+
+# ------------------------------------------------- fixes from the v1.2.0 review
+class TestReview120:
+    def _sent(self, monkeypatch, *records):
+        seen = {}
+        def fake_ui(action, steps, session_id="__current__"):
+            seen["steps"] = steps
+            _append(S1, *records)
+            return {"action": action, "executed": True, "dry_run": False, "steps": [], "verified": None}
+        monkeypatch.setattr(cli_mod, "_ui", fake_ui)
+        monkeypatch.setattr(store.time, "sleep", lambda s: None)
+        return seen
+
+    def test_page_focus_stops_before_paste(self, fake_env, monkeypatch):
+        """The review's live failure: a page in the Browser pane kept focus through the focus shortcut."""
+        fb = _fake_backend(monkeypatch, role="AXWebArea")
+        with pytest.raises(CliError) as err:
+            ui.perform("chat send", ui.open_session_steps(S1) + cli_mod._send_steps("hi"))
+        assert err.value.code == "composer_not_focused"
+        assert not [c for c in fb.calls if c[0] == "paste"]
+        assert [c for c in fb.calls if c[0] == "keys"] == [("keys", "cmd+shift+h")]  # no Enter either
+
+    @pytest.mark.parametrize("role", ["AXTextArea", None])
+    def test_text_or_unknown_focus_goes_ahead(self, fake_env, monkeypatch, role):
+        fb = _fake_backend(monkeypatch, role=role)
+        out = ui.perform("chat send", ui.open_session_steps(S1) + cli_mod._send_steps("hi"))
+        assert ("paste", "hi") in fb.calls and out["checks"]["focused_role_before_paste"] == role
+
+    def test_focus_check_can_be_switched_off(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch, role="AXWebArea")
+        monkeypatch.setenv("CLI_ANYTHING_CLAUDE_DESKTOP_SKIP_FOCUS_CHECK", "1")
+        ui.perform("chat send", ui.open_session_steps(S1) + cli_mod._send_steps("hi"))
+        assert ("paste", "hi") in fb.calls
+
+    def test_other_platforms_cannot_tell_focus(self):
+        assert make_backend("linux").focused_role() is None and make_backend("windows").focused_role() is None
+
+    def test_slash_presses_enter_twice_and_reports_activity(self, fake_env, monkeypatch):
+        seen = self._sent(monkeypatch, _user("/context", "u-slash"))
+        code, out = run_json("chat", "slash", "context", "-s", S1)
+        assert code == 0 and out["data"]["verified"] is True and out["data"]["transcript_activity"] is True
+        assert [s for s in seen["steps"] if s[0] == "keys"].count(("keys", "enter")) == 2
+
+    def test_slash_left_in_the_box_is_not_reported_as_done(self, fake_env, monkeypatch):
+        self._sent(monkeypatch)
+        monkeypatch.setattr(store, "wait_for", lambda pred, timeout, interval=1.0: pred())
+        code, out = run_json("chat", "compact", "-s", S1)
+        assert out["data"]["verified"] is False and out["data"]["transcript_activity"] is False
+
+    def test_queue_add_uses_the_queue_key_and_confirms(self, fake_env, monkeypatch):
+        seen = self._sent(monkeypatch, {"type": "queue-operation", "operation": "enqueue", "content": "later please",
+                                        "timestamp": "2026-01-02T09:00:00Z"})
+        code, out = run_json("chat", "queue-add", "-s", S1, "later please", "--verify-timeout", "0")
+        assert code == 0 and out["data"]["delivered"] == "queued" and out["data"]["verified"] is True
+        assert seen["steps"][-1] == ("keys", "cmd+enter")
+
+    def test_queue_add_without_a_queue_entry_is_an_error(self, fake_env, monkeypatch):
+        self._sent(monkeypatch)
+        code, out = run_json("chat", "queue-add", "-s", S1, "later please", "--verify-timeout", "0")
+        assert code == 1 and out["error"]["code"] == "queue_not_confirmed"
+
+    def test_wait_on_a_turn_without_reply_is_not_success(self, fake_env, monkeypatch):
+        self._sent(monkeypatch, _user("first question", "u-a"), _user("second question", "u-b"))
+        code, out = run_json("chat", "send", "-s", S1, "first question", "--wait", "1")
+        assert code == 1 and out["ok"] is False and out["error"]["code"] == "no_reply"
+        assert out["error"]["details"]["delivered"] is True

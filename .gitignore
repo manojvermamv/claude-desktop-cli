@@ -6,3 +6,7 @@ __pycache__/
 # local reference copy of the upstream project and the end-to-end scratch folder
 CLI-Anything/
 e2e-test-folder/
+
+# hand-off files for the external review loop
+.review/
+CODEX_REVIEW_PROMPT.md

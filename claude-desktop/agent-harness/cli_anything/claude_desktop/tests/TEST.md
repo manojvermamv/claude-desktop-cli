@@ -292,3 +292,19 @@ The second review (`REVIEW-1.1.0.md`) confirmed live on macOS that v1.1.0's key 
 New tests (`TestReview110`): bad flag combination rejected before sending, focus shortcut pressed before paste (and not for the side chat), reply taken from the prompt's own turn, old queue entry not accepted, new exact queue entry accepted, stale call on an idle process reported as unresolved, negative index without `--`.
 
 Not verified: the "Focus the message box" step has not been run against the live window.
+
+
+### v1.3.0 (2026-12-09): fixes from the third review
+
+The third review (`REVIEW-1.2.0.md`, by another agent against the live app) passed the focus step from the Browser address bar, Terminal input and Changes pane, and found five problems. Four are fixed in v1.3.0; the fifth (`chat effort`) is documented as not working on app 18.57950.1.
+
+| | Count |
+|---|---|
+| Collected | 159 |
+| Passed | 157 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+| CI subset | 146 passed |
+
+New tests (`TestReview120`): page focus stops before paste, text or unknown focus goes ahead, the focus check can be switched off, other platforms report unknown focus, slash presses Enter twice and reports transcript activity, a slash command left in the box is `verified: false`, queue-add uses the queue key and confirms a new entry, queue-add without an entry is `queue_not_confirmed`, a wait on a turn without reply is `no_reply`.
+
+Not verified: all four fixes use a mocked key layer in tests and have not been run against the live Claude Desktop window.

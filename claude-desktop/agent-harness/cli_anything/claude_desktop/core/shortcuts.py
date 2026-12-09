@@ -21,6 +21,7 @@ SHORTCUTS: dict[str, tuple[str, str, str]] = {
     "stop": ("esc", "Stop Claude's response", "chat"),
     "focus-prompt": ("cmd+shift+h", "Focus the message box", "chat"),
     "send": ("enter", "Send prompt / add diff comment", "chat"),
+    "queue": ("cmd+enter", "Queue the typed message while Claude is working", "chat"),
     "accept-suggestion": ("tab", "Accept suggested prompt (empty prompt box)", "chat"),
     "toggle-diff": ("cmd+shift+d", "Toggle diff (Changes) pane", "changes"),
     "submit-comments": ("cmd+enter", "Submit all diff comments", "changes"),
@@ -33,7 +34,7 @@ SHORTCUTS: dict[str, tuple[str, str, str]] = {
     "cycle-view-mode": ("ctrl+o", "Cycle transcript view modes (Normal, Thinking, Verbose)", "chat"),
     "permission-menu": ("cmd+shift+m", "Open permission mode menu", "chat"),
     "model-menu": ("cmd+shift+i", "Open model menu", "chat"),
-    "effort-menu": ("cmd+shift+e", "Open effort menu", "chat"),
+    "effort-menu": ("cmd+shift+e", "Open effort menu (did not open in a live check on app 18.57950.1)", "chat"),
     "new-environment": ("cmd+option+0", "New-session screen: open the New environment dialog", "sessions"),
 }
 for _n in range(1, 10):

@@ -4,6 +4,7 @@ An action is a list of steps. With ``dry_run`` the steps are returned without
 touching the app, so agents can inspect exactly what would be sent.
 
 Step kinds:  ("focus",)  ("link", url)  ("keys", mac_combo)  ("paste", text)  ("wait", seconds)
+             ("text_focus",)  stop unless a text field has keyboard focus (where the OS can tell)
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import time
 from cli_anything.claude_desktop.core.errors import CliError
 from cli_anything.claude_desktop.core.shortcuts import combo_for
 from cli_anything.claude_desktop.plat import get_backend
-from cli_anything.claude_desktop.plat.base import ENV_UI_DRY_RUN
+from cli_anything.claude_desktop.plat.base import ENV_SKIP_FOCUS_CHECK, ENV_UI_DRY_RUN
 
 Step = tuple
 
@@ -51,6 +52,8 @@ def perform(action: str, steps: list[Step], *, dry_run: bool = False) -> dict:
             described.append({"do": "wait", "seconds": step[1]})
         elif kind == "focus":
             described.append({"do": "focus_app"})
+        elif kind == "text_focus":
+            described.append({"do": "check_text_focus"})
         else:
             raise CliError("bad_step", f"Unknown UI step '{kind}'.")
     result = {"action": action, "method": "ui-automation", "os": backend.name,
@@ -70,6 +73,7 @@ def perform(action: str, steps: list[Step], *, dry_run: bool = False) -> dict:
                        f"'{action}' cannot send keys on {backend.display_name}: {permission.get('detail')}. Nothing was sent.",
                        hint=backend.ui_permission_note, os_name=backend.name)
     frontmost = None
+    focus_roles = []
     for s in described:
         if s["do"] in ("keys", "paste"):
             frontmost = _require_frontmost(backend, action)
@@ -83,8 +87,12 @@ def perform(action: str, steps: list[Step], *, dry_run: bool = False) -> dict:
             backend.focus_app()
         elif s["do"] == "wait":
             time.sleep(s["seconds"])
+        elif s["do"] == "check_text_focus":
+            focus_roles.append(_require_text_focus(backend, action))
     result["executed"] = True
     result["checks"] = {"input_permission": permission.get("granted"), "claude_was_frontmost": frontmost}
+    if focus_roles:
+        result["checks"]["focused_role_before_paste"] = focus_roles[-1]
     result["verified"] = None
     result["note"] = ("Input was sent, but its effect is not confirmed by this command. "
                       "Confirm it with a read command (for example 'chat read' or 'sessions show').")
@@ -104,3 +112,28 @@ def _require_frontmost(backend, action: str) -> bool | None:
                        hint="Bring Claude Desktop to the front (cli-anything-claude-desktop app focus) and retry.",
                        os_name=backend.name)
     return state
+
+
+# Roles that mean "the page itself has focus, not a field in it": typed text would be lost.
+NOT_A_TEXT_FIELD = {"AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"}
+
+
+def _require_text_focus(backend, action: str) -> str | None:
+    """Stop before pasting when keyboard focus is known to be on a page, not on a text field.
+
+    None means the OS could not say; the caller still verifies delivery afterwards.
+    """
+    if os.environ.get(ENV_SKIP_FOCUS_CHECK, "") == "1":
+        return None
+    role = backend.focused_role()
+    if role in NOT_A_TEXT_FIELD:
+        time.sleep(0.5)  # the focus shortcut may still be landing
+        role = backend.focused_role()
+    if role in NOT_A_TEXT_FIELD:
+        raise CliError("composer_not_focused",
+                       f"'{action}' stopped before typing: keyboard focus is on a page ({role}), not on the message box. "
+                       "No text was pasted and nothing was sent.",
+                       hint="This happens when a page inside the Browser pane holds focus. Close the Browser pane "
+                            "('browser toggle') or click the message box once, then retry.",
+                       os_name=backend.name, details={"focused_role": role})
+    return role

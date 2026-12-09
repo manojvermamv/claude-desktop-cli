@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.3.0 - 2026-12-09
+
+Fixes for the findings of the third end-to-end review ([REVIEW-1.2.0.md](REVIEW-1.2.0.md)). That review confirmed
+live on macOS that the "Focus the message box" step works from the Browser address bar, the Terminal input and the
+Changes pane, and that `chat stop`, `chat mention`, `side-chat open/close`, `sessions next/previous`,
+`chat view-mode`, `browser select-element`, `window close-pane` and the model and permission menus work.
+
+### Fixed
+- **A page inside the Browser pane could keep keyboard focus through the focus shortcut**, so the paste and Enter
+  went to that page. On macOS the CLI now reads which control has focus before pasting and stops with
+  `composer_not_focused` (nothing pasted, nothing sent) when a page, not a text field, has it. Where the role cannot
+  be read the send goes ahead and is still verified afterwards. Windows and Linux cannot read the role.
+- **`chat slash` and `chat compact` left the command in the message box.** The first Enter only picks the command
+  from the autocomplete list; the CLI now presses Enter twice and reports `transcript_activity` and `verified`
+  (true or false) from the session's transcript.
+- **`chat queue-add` pressed plain Enter and checked nothing.** It now presses the app's queue key (`Cmd+Enter`,
+  `Ctrl+Enter` on Windows/Linux) and fails with `queue_not_confirmed` unless the exact text appears as a new queue
+  entry or in the conversation.
+- **`chat send --wait` returned success with `reply: null`** when the next user message closed the turn before
+  Claude wrote anything. That is now the error `no_reply`.
+
+### Changed
+- `shortcuts list` has a new entry, `queue`. The `effort-menu` entry notes that it did not open the menu in the
+  live check on app 18.57950.1.
+- UI results include `checks.focused_role_before_paste` for commands that type into the message box.
+- `CLI_ANYTHING_CLAUDE_DESKTOP_SKIP_FOCUS_CHECK=1` switches the new focus check off.
+- 10 more regression tests (157 passed, 2 skipped on macOS).
+
+### Not verified
+- The focus-role check, the double Enter for slash commands and the `Cmd+Enter` queue key are covered by tests with a
+  mocked key layer only. They have not been run against the live window.
+
 ## 1.2.0 - 2026-12-09
 
 Fixes for the findings of the second end-to-end review ([REVIEW-1.1.0.md](REVIEW-1.1.0.md)), which also confirmed

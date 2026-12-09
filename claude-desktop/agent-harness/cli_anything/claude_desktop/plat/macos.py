@@ -88,6 +88,56 @@ class MacOSBackend(PlatformBackend):
             return None
         return BUNDLE_ID in info.stdout
 
+    def focused_role(self) -> str | None:
+        """Accessibility role of the element that has keyboard focus (for example AXTextArea), or None."""
+        try:
+            import ctypes
+            ax = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+            cf = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            vp = ctypes.c_void_p
+            cf.CFStringCreateWithCString.restype = vp
+            cf.CFStringCreateWithCString.argtypes = [vp, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFStringGetCString.argtypes = [vp, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFGetTypeID.argtypes = [vp]
+            cf.CFStringGetTypeID.restype = ctypes.c_ulong
+            cf.CFRelease.argtypes = [vp]
+            ax.AXUIElementCreateSystemWide.restype = vp
+            ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+            ax.AXUIElementCopyAttributeValue.argtypes = [vp, vp, ctypes.POINTER(vp)]
+            utf8 = 0x08000100
+
+            def attr(element, name):
+                key = cf.CFStringCreateWithCString(None, name.encode(), utf8)
+                out = vp()
+                err = ax.AXUIElementCopyAttributeValue(element, key, ctypes.byref(out))
+                cf.CFRelease(key)
+                return out.value if err == 0 and out.value else None
+
+            system = ax.AXUIElementCreateSystemWide()
+            if not system:
+                return None
+            focused = attr(system, "AXFocusedUIElement")
+            cf.CFRelease(system)
+            if not focused:
+                return None
+            role = attr(focused, "AXRole")
+            cf.CFRelease(focused)
+            if not role:
+                return None
+            text = None
+            if cf.CFGetTypeID(role) == cf.CFStringGetTypeID():
+                buf = ctypes.create_string_buffer(256)
+                if cf.CFStringGetCString(role, buf, 256, utf8):
+                    text = buf.value.decode("utf-8", "replace") or None
+            cf.CFRelease(role)
+            return text
+        except Exception:
+            return None
+
     _MODIFIERS = {"command": "kCGEventFlagMaskCommand", "shift": "kCGEventFlagMaskShift",
                   "option": "kCGEventFlagMaskAlternate", "alt": "kCGEventFlagMaskAlternate",
                   "ctrl": "kCGEventFlagMaskControl", "control": "kCGEventFlagMaskControl"}

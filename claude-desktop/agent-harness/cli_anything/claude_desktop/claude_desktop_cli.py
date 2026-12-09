@@ -767,15 +767,47 @@ def chat_wait(timeout, after_index):
     return transcript.public_message(last)
 
 
-def _send_steps(text: str, focus: bool = True) -> list:
+def _send_steps(text: str, focus: bool = True, send: str = "send", repeat_send: bool = False) -> list:
     """Type text into the message box and send it.
 
     Opening a session does not move keyboard focus: if the Browser address bar or the Terminal
     pane had it, a paste would land there. So the app's own "Focus the message box" shortcut is
-    pressed first. That is a mitigation, not proof; 'chat send' still verifies the transcript.
+    pressed first, and the run stops before pasting when the OS reports that a page, not a text
+    field, still has focus. Both are mitigations, not proof; callers verify the transcript.
+
+    repeat_send presses the send key twice: for slash commands the first Enter only picks the
+    command from the autocomplete list.
     """
     lead = [ui.shortcut("focus-prompt"), ("wait", 0.3)] if focus else []
-    return lead + [("paste", text), ("wait", 0.2), ui.shortcut("send")]
+    steps = lead + [("text_focus",), ("paste", text), ("wait", 0.2), ui.shortcut(send)]
+    if repeat_send:
+        steps += [("wait", 0.4), ui.shortcut(send)]
+    return steps
+
+
+def _transcript_size(rec: dict) -> int:
+    total = 0
+    for p in store.session_transcripts(rec):
+        try:
+            total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _confirm_activity(rec: dict, result: dict, size_before: int, timeout: float = 10.0) -> dict:
+    """After a slash command: say whether the session's transcript recorded anything new."""
+    if not result.get("executed"):
+        return result
+    grew = bool(store.wait_for(lambda: _transcript_size(rec) > size_before, timeout, 1.0))
+    result["transcript_activity"] = grew
+    if grew:
+        result.update(verified=True, note="The session's transcript recorded new activity after the command.")
+    else:
+        result.update(verified=False,
+                      note=f"No new transcript activity within {timeout:g} seconds: the command may still be "
+                           "sitting in the message box. Look at the app before retrying.")
+    return result
 
 
 def _find_prompt(rec: dict, text: str, after: int) -> dict | None:
@@ -806,7 +838,8 @@ def _queued(rec: dict, text: str, queue_before: list[str]) -> bool:
 
 
 def _turn_reply(rec: dict, prompt_index: int):
-    """(finished, reply) for the turn that starts at prompt_index.
+    """(finished, reply) for the turn that starts at prompt_index. Finished with no reply means
+    the turn was closed by the next user message before Claude wrote any text.
 
     The turn is the run of messages after the prompt up to the next user message, so a later
     turn's reply is never returned for this prompt.
@@ -899,30 +932,69 @@ def chat_send(text, wait_s, verify_timeout, no_verify):
     if wait_s:
         def replied():
             done, reply = _turn_reply(rec, prompt["index"])
-            return (reply or True) if done else None
+            return (reply or "no_reply") if done else None
         got = store.wait_for(replied, wait_s, 1.5)
         if got is None:
             raise CliError("timeout", f"The prompt was delivered, but no finished reply came within {wait_s:g} seconds.",
                            hint="Check 'sessions status'; the session may be waiting for an approval.",
                            exit_code=5, details={"delivered": True, "prompt_index": prompt["index"]})
-        result["reply"] = transcript.public_message(got) if isinstance(got, dict) else None
+        if not isinstance(got, dict):
+            raise CliError("no_reply",
+                           "The prompt was delivered, but its turn ended without a reply from Claude: "
+                           "the next user message started before any answer was written (stopped or superseded).",
+                           hint="Read the conversation with 'chat read' before sending again.",
+                           details={"delivered": True, "prompt_index": prompt["index"]})
+        result["reply"] = transcript.public_message(got)
     return result
 
 
 @cmd(chat, "queue-add", session=True, tag=UI_TAG)
 @click.argument("text")
-def chat_queue_add(text):
-    """Queue a message while Claude is working (same input as 'chat send')."""
-    return _ui("chat queue-add", _send_steps(text))
+@click.option("--verify-timeout", default=15.0, show_default=True,
+              help="Seconds to wait for the message to appear in the queue or the conversation.")
+def chat_queue_add(text, verify_timeout):
+    """Queue a message while Claude is working (the app's queue key), then confirm it was queued.
+
+    Fails with 'queue_not_confirmed' when neither the queue nor the conversation shows the exact text.
+    """
+    if not text.strip():
+        raise CliError("empty_prompt", "The message is empty.")
+    rec = _rec()
+    before = len(_conv(rec).messages)
+    queue_before = _queue_texts(rec)
+    result = _ui("chat queue-add", _send_steps(text, send="queue"))
+    if not result["executed"]:
+        return result
+
+    def landed():
+        if _queued(rec, text, queue_before):
+            return "queued"
+        return "recorded" if _find_prompt(rec, text, before) else None
+    where = store.wait_for(landed, verify_timeout, 1.0)
+    if where is None:
+        raise CliError("queue_not_confirmed",
+                       f"Input was sent, but the exact message is neither in the queue nor in the conversation of "
+                       f"session {rec['sessionId']} after {verify_timeout:g} seconds. Do not retry before looking at the app.",
+                       hint="The text may still be in the message box. The queue key only queues while Claude is working.",
+                       details=_misdelivery(rec, text, before))
+    result.update(verified=True, delivered=where,
+                  note="The message is waiting in the queue." if where == "queued"
+                  else "Claude was not busy any more: the message went straight into the conversation.")
+    return result
 
 
 @cmd(chat, "slash", session=True, tag=UI_TAG)
 @click.argument("command")
 @click.argument("args", nargs=-1)
 def chat_slash(command, args):
-    """Run a slash command, for example: chat slash compact, chat slash code-review."""
+    """Run a slash command, for example: chat slash compact, chat slash code-review.
+
+    Reports 'transcript_activity' so you can tell a submitted command from one left in the message box.
+    """
     text = "/" + command.lstrip("/") + (" " + " ".join(args) if args else "")
-    return _ui("chat slash", _send_steps(text))
+    rec = _rec()
+    size = _transcript_size(rec)
+    return _confirm_activity(rec, _ui("chat slash", _send_steps(text, repeat_send=True)), size)
 
 
 @cmd(chat, "mention", session=True, tag=UI_TAG)
@@ -936,7 +1008,9 @@ def chat_mention(path, text):
 @cmd(chat, "compact", session=True, tag=UI_TAG)
 def chat_compact():
     """Compact the session (sends /compact)."""
-    return _ui("chat compact", _send_steps("/compact"))
+    rec = _rec()
+    size = _transcript_size(rec)
+    return _confirm_activity(rec, _ui("chat compact", _send_steps("/compact", repeat_send=True)), size, 20.0)
 
 
 _simple_ui(chat, "stop", "stop", "Stop / interrupt Claude's response.")
