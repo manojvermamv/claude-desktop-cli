@@ -1,5 +1,101 @@
 # Changelog
 
+## 1.6.0 - 2026-12-10
+
+Fixes for a field report from agent-driven use of v1.5.1 on macOS (Claude Desktop 18.57950.1): fourteen problems
+hit while starting a session in a chosen folder, sending prompts and reading state.
+
+### Added
+- **`sessions new --folder <dir>` works.** It opens the app's own "new session here" link
+  (`claude://code/new?folder=...`), so no file dialog is involved and no key is pressed to pick the folder.
+  `--project <name>` picks an existing project, `--preset <name>` a saved environment's folder, `--file <path>`
+  attaches a file to the first message, `--prefill` leaves the prompt in the box unsent. With `--prompt` the
+  command waits for the new session and returns its `session_id`. Without it the result says `draft: true`:
+  the app creates a session only when the first message is sent.
+- **`sessions workspaces`**: every folder a session can start in (projects, saved environments, trusted
+  folders) with `trusted`, `exists` and the command to start there.
+- **`window dialogs`** (macOS): dialogs and prompts on screen with their text, buttons, choices and the selected
+  choice, read from the accessibility tree. Nothing is clicked. `window find <text>` searches the visible window.
+- **`window screenshot -o file.png`**: a picture of the app window with JSON output (macOS: the window only;
+  Windows and Linux: the screen).
+- **`chat composer`** reads the unsent text in the message box; `--no-focus` reads it without pressing any key.
+  **`chat clear-composer`** empties it.
+- **`sessions usage --total`** adds up all sessions (`--project`, `--all`).
+- **`app compat`**: a read-only check to run after an app update. It compares the app build with the one the CLI
+  was verified against (18.57950.1), then checks the session files, transcripts, process records, saved
+  environments, the links and field names inside the app's own code, and (macOS) the message box. Each failed
+  check names the commands it affects. `--save-baseline` remembers a working build so the next update is
+  noticed, `--strict` exits 1 on a failure, `--problems` hides what passed. Keyboard shortcuts are not covered.
+- **`app compat --fix`** repairs what can be worked out from the data after an app update, and writes only the
+  CLI's own `overrides.json`, never the app's files. It maps a renamed session-record field (`cliSessionId`, `cwd`)
+  back to the name the CLI reads, found by what the values are, and learns a renamed message box. It does not guess:
+  with two equally good candidates it reports the problem instead. `--reset-fixes` removes every adjustment.
+- **`shortcuts set <name> <combo>`** and **`shortcuts reset [name]`**: use another key when an update moved a
+  shortcut. `shortcuts list` marks overridden entries.
+- A session record without `sessionId` is still listed: the id is taken from the record's file name.
+- **`app doctor`** names the program that needs the grant (`permission_holder`), checks Screen Recording, and
+  takes `--request-permission` (shows the OS prompt) and `--open-settings accessibility|screen-recording`.
+
+### Fixed
+- **`needs_input` had no reason.** `sessions status` now returns `needs_input_reasons` (`tool_approval`,
+  `interrupted`, `reply_asks_something`, `workspace_trust`, `app_dialog_or_unknown`), `needs_input_since` and
+  `waiting_seconds`; `--dialogs` adds what the window shows. An untrusted folder is detected from Claude Code's
+  own trust record, so the "Trust this workspace?" wait is no longer reported as nothing.
+- **`prompt_not_delivered` was a false failure on forked sessions.** The app records the first message of a fork
+  as a `<system-reminder>` block plus the typed text; that prefix is now ignored when matching (the typed text
+  must still match exactly).
+- **An aborted send left the pasted text behind, and the retry sent it twice.** The pointer-in-corner check runs
+  before the first key. The message box must be empty before a paste (`composer_not_empty`, or `--append`), and
+  must hold the text after it (`paste_not_applied`, for example when Cmd+V arrived as a plain "v"); Enter is not
+  pressed otherwise. Any error after the paste says so and carries `details.typed`, `details.sent` and
+  `details.steps_done`.
+- **`changes` and `git` commands failed when the session folder only contained the repository.** They now use
+  the one repository inside it (reported as `repository`); with several, `multiple_repos` lists them for `--dir`.
+- **Missing usage read as zero.** `cost_usd` is null with `cost_known: false` when no cost was recorded; tokens
+  then come from the replies' own figures (`usage_source: "messages"`) or are null.
+- The app-process lookup on macOS skipped the app when the command was started from inside it.
+
+### Fixed after the review of this version
+A seventh review ([REVIEW-1.6.0.md](REVIEW-1.6.0.md)) ran the uncommitted 1.6.0 against the live app (18.57950.2).
+It confirmed live: the folder link opens the new-session screen in the right folder with no file dialog,
+`--project`, `--prefill`, `chat composer`, `chat clear-composer`, `composer_not_empty`, the paste check on plain,
+multi-line Unicode, mention and slash prompts, `window dialogs` on a real trust dialog, `window find`,
+`window screenshot`, the reasons and timing of `needs_input`, `app compat`, `app compat --fix` and `shortcuts set`.
+Its seven findings are fixed:
+- **The paste check could press Enter on wrong text** of about the right length. Any readable mismatch now stops.
+- **`sessions new --prompt` typed into a trust dialog.** Claude Desktop keeps its own trust decision and asked
+  although Claude Code's record said trusted. Every send now checks the window for a blocking dialog first and
+  stops with `blocked_by_dialog` (nothing typed), carrying the dialog. The result names the trust source
+  (`workspace_trust_source: "claude_code_record"`) and says the app can still ask.
+- **`chat send --append` reported `prompt_not_delivered`** for a message that was sent. It is now verified against
+  the combined message and returns it as `sent_text`.
+- **The dialog scan missed the permission card and could match chat text.** A prompt card must now be small and
+  hold its own action button ("Allow once" / "Deny", "Trust ..."). Results carry `scope: "window"`: they are not
+  tied to one session.
+- **`app compat --fix` could take any existing folder for the session folder.** A candidate must now be a folder
+  the app keeps transcripts for.
+- **A total with no recorded cost was `0.0`.** It is null, with `sessions_with_known_cost`.
+- The read of `~/.claude.json` for the trust flag is documented: the file can hold credentials, only the trust
+  flag is taken from it.
+
+Open after that review: `--file` did not show an attachment on the new-session screen in the live check, and
+`sessions new --prompt` did not get to return a `session_id` live, because the trust dialog came first.
+
+### Still not automatable
+`sessions delete / rename / archive`, `chat attach` on an existing session, `chat edit`, `approvals deny`, and the
+Worktree and branch controls of the new-session screen. Trust and model-safeguard choices are readable but are left
+to a person on purpose.
+
+### Verified
+- Live on macOS, read-only: `window screenshot`, `window dialogs`, `window find`, `chat composer --no-focus`,
+  `sessions status --dialogs`, `sessions workspaces`, `sessions usage --total`, `app doctor`, `app compat`.
+- Run live by the seventh review: see "Fixed after the review of this version". The fixes made after it
+  (`blocked_by_dialog`, the stricter paste check, `--append` verification, the permission card) are covered by
+  tests with a fake backend and have not run live. No model-safeguard dialog has been seen live.
+
+### Tests
+- 39 new tests (213 passed, 2 skipped on macOS).
+
 ## 1.5.1 - 2026-12-09
 
 A sixth review ([REVIEW-1.5.0.md](REVIEW-1.5.0.md)) ran v1.5.0 against the live app on macOS and confirmed all

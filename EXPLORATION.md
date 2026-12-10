@@ -96,7 +96,7 @@ IDs are used in the coverage table. "OS diff" lists what changes between systems
 | ID | Item | Access | OS diff |
 |---|---|---|---|
 | N1 | Open new-session screen | KEY (or LINK `claude://code/new`) | Cmd+N vs Ctrl+N |
-| N2 | Choose project folder ("Open folder...") | UI (native file dialog) | dialog differs per OS |
+| N2 | Choose project folder ("Open folder...") | LINK `claude://code/new?folder=<path>` (also `file=`, `q=`); the native dialog is not needed | none |
 | N3 | Model picker | KEY (Cmd+Shift+I, then 1-9) | Ctrl on Win/Linux |
 | N4 | Permission mode: Manual, Accept edits, Plan, Auto, Bypass permissions | KEY (Cmd+Shift+M, then 1-9) | Ctrl on Win/Linux |
 | N5 | Worktree toggle, base branch | UI | none |

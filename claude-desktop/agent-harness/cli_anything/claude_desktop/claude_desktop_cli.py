@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 import shlex
 import sys
 import time
@@ -18,7 +19,7 @@ import click
 
 from cli_anything.claude_desktop import __version__
 from cli_anything.claude_desktop.core import export as export_mod
-from cli_anything.claude_desktop.core import gitops, project, shortcuts, store, transcript, ui
+from cli_anything.claude_desktop.core import dialogs, gitops, project, shortcuts, store, transcript, ui
 from cli_anything.claude_desktop.core.errors import CliError, human_only, not_automatable
 from cli_anything.claude_desktop.core.session import Session
 from cli_anything.claude_desktop.plat import get_backend
@@ -191,6 +192,24 @@ def _cwd(rec: dict | None = None, sub: str | None = None) -> str:
     return cwd
 
 
+def _repo(rec: dict | None = None, sub: str | None = None) -> str:
+    """The Git repository a session works in. The session folder itself, or - when that folder only
+    contains the repository - the one repository inside it, as the app does."""
+    rec = rec or _rec()
+    cwd = _cwd(rec, sub)
+    if sub or gitops.is_repo(cwd):
+        return cwd
+    found = gitops.repos_under(cwd, [a.get("gitRoot") for a in rec.get("gitAnchors") or [] if a.get("gitRoot")])
+    if len(found) == 1:
+        return found[0]
+    if found:
+        names = [Path(f).relative_to(Path(cwd).resolve()).as_posix() for f in found]
+        raise CliError("multiple_repos", f"{cwd} is not a Git repository and holds {len(found)} of them.",
+                       hint="Pick one with --dir <subfolder>: " + ", ".join(names), details={"repositories": found})
+    raise CliError("not_a_git_repo", f"{cwd} is not a Git repository and has none directly inside it.",
+                   hint="Diff, branch, commit and PR commands need a Git repository. If it is deeper, pass --dir <subfolder>.")
+
+
 def _ui(action: str, steps: list, session_id: str | None = "__current__") -> dict:
     if session_id == "__current__":
         session_id = _rec()["sessionId"]
@@ -311,8 +330,12 @@ def app_logs(name, lines, pattern):
 
 
 @cmd(app, "doctor")
-def app_doctor():
-    """Check what works on this machine: data, clipboard, git, gh, UI automation."""
+@click.option("--request-permission", is_flag=True,
+              help="Ask the OS to show its own input-permission prompt for this program (macOS). Grants nothing by itself.")
+@click.option("--open-settings", type=click.Choice(["accessibility", "screen-recording"]), default=None,
+              help="Open that privacy pane of System Settings (macOS) so a person can allow the program.")
+def app_doctor(request_permission, open_settings):
+    """Check what works on this machine: data, clipboard, git, gh, UI automation, screenshots."""
     import shutil
     b = get_backend()
     checks = [{"check": "official_build", "ok": b.official_build, "detail": b.official_build_note},
@@ -337,7 +360,74 @@ def app_doctor():
     copy_cmds, _ = b._clipboard_commands()
     clip = next((c[0] for c in copy_cmds if shutil.which(c[0])), None)
     checks.append({"check": "clipboard", "ok": bool(clip), "detail": clip or b.clipboard_hint()})
-    return {"os": b.name, "checks": checks, "permission_note": b.ui_permission_note}
+    shot = b.screen_capture_status()
+    checks.append({"check": "screenshot_permission", "ok": shot.get("granted") is not False,
+                   "granted": shot.get("granted"), "detail": shot.get("detail")})
+    out = {"os": b.name, "checks": checks, "permission_note": b.ui_permission_note,
+           "permission_holder": b.permission_holder()}
+    if request_permission:
+        out["permission_request"] = {"requested": False, "dry_run": True} if _state["dry_run"] else b.request_ui_permission()
+    if open_settings:
+        out["settings_opened"] = None if _state["dry_run"] else b.open_permission_settings(open_settings)
+    return out
+
+
+@cmd(app, "compat")
+@click.option("--save-baseline", is_flag=True, help="Remember this app build as checked, so a later update is noticed.")
+@click.option("--strict", is_flag=True, help="Exit with code 1 when any check fails.")
+@click.option("--problems", is_flag=True, help="Show only checks that did not pass.")
+@click.option("--fix", "do_fix", is_flag=True, help="Repair what can be worked out from the data (renamed record fields, renamed message box).")
+@click.option("--reset-fixes", is_flag=True, help="Remove every stored adjustment (record fields, message box, shortcuts).")
+def app_compat(save_baseline, strict, problems, do_fix, reset_fixes):
+    """Check, after an app update, that everything this CLI relies on is still there.
+
+    Read-only. Covers the app version, session files, transcripts, process records, saved
+    environments, the links and field names inside the app, and (macOS) the message box.
+    'result' is pass, warn or fail; each failed check names the commands it affects.
+    Keyboard shortcuts are not covered: they can only be confirmed by pressing them.
+
+    --fix writes only the CLI's own overrides file, never the app's data: it maps a renamed
+    session-record field back to the name the CLI reads and learns a renamed message box.
+    A moved shortcut is set by hand with 'shortcuts set'.
+    """
+    from cli_anything.claude_desktop.core import compat, overrides
+    if reset_fixes and do_fix:
+        raise CliError("usage_error", "Use --fix or --reset-fixes, not both.", exit_code=2)
+    before = fixes = None
+    if reset_fixes:
+        overrides.reset()
+    if do_fix:
+        before = compat.run(__version__)["summary"]
+        fixes = compat.fix()
+    data = compat.run(__version__)
+    if reset_fixes:
+        data["fixes_reset"] = True
+    if fixes is not None:
+        data["fix"] = dict(fixes, summary_before=before, summary_after=data["summary"])
+    if save_baseline:
+        if data["result"] == "fail":
+            data["baseline_saved"] = False
+            data["baseline_note"] = "Not saved: a check failed. A baseline marks a build that works."
+        else:
+            data["baseline"] = compat.save_baseline(data["app_version"], __version__, data["summary"])
+            data["baseline_saved"] = True
+    if problems:
+        data["checks"] = [c for c in data["checks"] if c["status"] != "pass"]
+    if strict and data["result"] == "fail":
+        failed = [c for c in data["checks"] if c["status"] == "fail"]
+        raise CliError("incompatible_app", f"{len(failed)} compatibility check(s) failed for app {data['app_version']}.",
+                       hint="; ".join(f"{c['check']}: {c.get('affects', c['detail'])}" for c in failed)[:600],
+                       details=data)
+    mark = {"pass": "ok  ", "warn": "WARN", "fail": "FAIL", "unknown": "?   "}
+    lines = [f"Result: {data['result']}  (app {data['app_version']}, verified against {data['verified_app_version']})"]
+    lines += [f"{mark[c['status']]} {c['check']}: {c['detail']}" + (f"  -> affects: {c['affects']}" if c.get("affects") else "")
+              for c in data["checks"]]
+    for f in (data.get("fix") or {}).get("applied", []):
+        lines.append(f"FIXED {f['fix']}: {f['detail']}")
+    for f in (data.get("fix") or {}).get("needs_a_person", []):
+        lines.append(f"TODO  {f['problem']} {f['do']}")
+    lines.append(data["not_checked"])
+    return data, "\n".join(lines)
 
 
 # ------------------------------------------------------------------- sessions
@@ -371,15 +461,81 @@ def sessions_show():
 
 
 @cmd(sessions, "status", session=True)
-def sessions_status():
-    """Status of one session: working, needs_input, failed, idle or archived."""
+@click.option("--dialogs", "with_dialogs", is_flag=True, help="Also read the dialogs the app window is showing.")
+def sessions_status(with_dialogs):
+    """Status of one session, and for needs_input: why it waits and since when.
+
+    'needs_input_reasons' lists every cause the files show (tool approval, an interrupted turn, a
+    question in the reply, an untrusted folder). 'app_dialog_or_unknown' means the app is showing
+    something that is not on disk: read it with --dialogs or 'window dialogs'.
+    """
     rec = _rec()
     row = store.summarize(rec, store.live_processes(), store.pinned_ids())
     pending = _conv(rec).pending_tool_calls()
     status = row["status"]
-    return {"id": row["id"], "title": row["title"], "status": status, "live": row["live"],
-            "pending_tool_calls": [transcript.public_tool(c) for c in pending],
-            "summary": row["summary"], "needs_action": row["needs_action"]}
+    out = {"id": row["id"], "title": row["title"], "status": status, "live": row["live"],
+           "pending_tool_calls": [transcript.public_tool(c) for c in pending],
+           "summary": row["summary"], "needs_action": row["needs_action"]}
+    out.update(_blockers(rec, row, pending))
+    if with_dialogs:
+        out["app_dialogs"] = _window_dialogs()
+    return out
+
+
+def _blockers(rec: dict, row: dict, pending: list) -> dict:
+    """Why a session waits: every cause the files show, and since when. Empty for other statuses."""
+    if row["status"] != "needs_input":
+        return {"needs_input_reasons": [], "needs_input_since": None}
+    proc = store.live_processes().get(rec["sessionId"]) or {}
+    reasons = []
+    if pending:
+        reasons.append({"reason": "tool_approval", "detail": f"{len(pending)} tool call(s) have no result yet; see 'approvals list'."})
+    if rec.get("interruptedAwaitingPerson"):
+        reasons.append({"reason": "interrupted", "detail": "The turn was interrupted and waits for a person."})
+    if row["needs_action"]:
+        reasons.append({"reason": "reply_asks_something", "detail": row["needs_action"]})
+    if store.workspace_trusted(rec.get("cwd") or "") is False:
+        reasons.append({"reason": "workspace_trust", "who_answers": "a person",
+                        "detail": f"The folder {rec.get('cwd')} is not recorded as trusted: the app shows "
+                                  "'Trust this workspace?' and waits. That is a permission decision for a person."})
+    if not reasons:
+        reasons.append({"reason": "app_dialog_or_unknown",
+                        "detail": "Nothing in the session's files explains the wait. The app is most likely showing a "
+                                  "dialog that is not written to disk (workspace trust, a model safeguard choice, a sign-in "
+                                  "or permission prompt). Run 'window dialogs' to read it or 'window screenshot' to see it."})
+    since = proc.get("statusUpdatedAt") or proc.get("updatedAt")
+    if isinstance(since, (int, float)):
+        since = store.iso(since)
+    if not since:
+        paths = store.session_transcripts(rec)
+        try:
+            since = store.iso(paths[-1].stat().st_mtime * 1000) if paths else None
+        except OSError:
+            since = None
+    waited = None
+    if since:
+        try:
+            from datetime import datetime
+            waited = round(time.time() - datetime.fromisoformat(str(since).replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    return {"needs_input_reasons": reasons, "needs_input_since": since, "waiting_seconds": waited}
+
+
+def _window_dialogs() -> dict:
+    """Dialogs and known prompts on screen, read from the accessibility tree (nothing is pressed)."""
+    b = get_backend()
+    nodes = b.window_nodes()
+    if nodes is None:
+        perm = b.ui_permission_status()
+        return {"readable": False, "count": None, "dialogs": [],
+                "detail": ("The window cannot be read: " + (perm.get("detail") or "") if perm.get("granted") is False
+                           else f"Reading the window is not supported or the app is not running on {b.display_name}."),
+                "hint": "Use 'window screenshot' to see the window instead."}
+    found = dialogs.find_dialogs(nodes)
+    return {"readable": True, "count": len(found), "dialogs": found, "elements_read": len(nodes), "scope": "window",
+            "note": "These are whatever the app window shows now. They are not tied to one session: a dialog can belong "
+                    "to another session or to a new-session draft."}
 
 
 @cmd(sessions, "search")
@@ -452,28 +608,182 @@ def sessions_switch():
     return ui.perform("sessions switch", [("link", ui.session_link(rec["sessionId"]))], dry_run=_state["dry_run"])
 
 
+def _pick_project(ref: str) -> str:
+    """Folder of an existing project, by name, path or unique part of either."""
+    rows = project.list_projects()
+    low = ref.lower()
+    hits = [r for r in rows if r["cwd"] == ref or r["name"].lower() == low] or \
+           [r for r in rows if low in r["cwd"].lower()]
+    if len(hits) == 1:
+        return hits[0]["cwd"]
+    if not hits:
+        raise CliError("project_not_found", f"No project matches '{ref}'.",
+                       hint="Run 'sessions workspaces' to see the folders, or pass --folder <path>.")
+    raise CliError("ambiguous_project", f"'{ref}' matches {len(hits)} projects.",
+                   hint="Use the full path. Matches: " + "; ".join(h["cwd"] for h in hits[:8]))
+
+
+def _pick_preset(ref: str) -> dict:
+    rows = store.presets()
+    low = ref.lower()
+    hits = [r for r in rows if r.get("id") == ref or (r.get("name") or "").lower() == low] or \
+           [r for r in rows if low in (r.get("name") or "").lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise CliError("preset_not_found", f"No saved environment matches '{ref}'.",
+                       hint="Run 'sessions presets' to see them.")
+    raise CliError("ambiguous_preset", f"'{ref}' matches {len(hits)} saved environments.",
+                   hint="Matches: " + "; ".join(str(h.get("name")) for h in hits[:8]))
+
+
+def _new_session_link(folders: list[str], attach: list[str], prompt: str = "") -> str:
+    """The app's own link for "new Code session here": no file dialog is involved."""
+    from urllib.parse import quote, urlencode
+    pairs = [("folder", f) for f in folders] + [("file", f) for f in attach]
+    if prompt:
+        pairs.append(("q", prompt))
+    return "claude://code/new" + ("?" + urlencode(pairs, quote_via=quote) if pairs else "")
+
+
+def _existing(path: str, what: str, want_dir: bool) -> str:
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    p = p.resolve()
+    if (want_dir and not p.is_dir()) or (not want_dir and not p.is_file()):
+        raise CliError("folder_missing" if want_dir else "file_missing",
+                       f"{what} not found: {p}. Nothing was opened.")
+    return str(p)
+
+
 @cmd(sessions, "new", tag=UI_TAG)
+@click.option("--folder", "folders", multiple=True, help="Folder to start the session in (repeatable). Uses the app's own link, no file dialog.")
+@click.option("--project", "project_ref", default=None, help="An existing project: name, path or unique part (see 'sessions workspaces').")
+@click.option("--preset", "preset_ref", default=None, help="A saved environment by name or id: starts in its folder.")
+@click.option("--file", "attach", multiple=True, help="File to attach to the new session's first message (repeatable).")
 @click.option("--prompt", default="", help="First prompt to send.")
-@click.option("--environment", "env_n", type=click.IntRange(1, 9), help="Pick saved environment N on the new-session screen.")
+@click.option("--prefill", is_flag=True, help="Put --prompt in the message box without sending it (a draft).")
+@click.option("--environment", "env_n", type=click.IntRange(1, 9), help="Pick environment N on the new-session screen (Local, SSH, Cloud, ...).")
 @click.option("--model-item", type=click.IntRange(1, 9), help="Pick item N in the model menu.")
-@click.option("--folder", default=None, help="Not automatable: the folder picker is a native dialog.")
+@click.option("--wait-session", default=20.0, show_default=True, help="After sending the prompt: seconds to wait for the new session to appear.")
 @click.option("--worktree", is_flag=True, help="Not automatable: the Worktree toggle has no shortcut.")
 @click.option("--branch", default=None, help="Not automatable: the branch picker has no shortcut.")
-def sessions_new(prompt, env_n, model_item, folder, worktree, branch):
-    """Open the new-session screen, optionally pick an environment and send a first prompt."""
-    if folder or worktree or branch:
-        raise not_automatable("sessions new --folder/--worktree/--branch",
-                              "the folder picker is a native file dialog and the Worktree and branch controls have no shortcut",
-                              "press the New session shortcut, choose the folder, toggle Worktree, then type the prompt. "
-                              "Saved environments ('sessions presets') can be picked with --environment N.")
-    steps = [("focus",), ("wait", 0.6), ui.shortcut("new-session"), ("wait", 0.8)]
+def sessions_new(folders, project_ref, preset_ref, attach, prompt, prefill, env_n, model_item, wait_session, worktree, branch):
+    """Open the new-session screen in a chosen folder, project or saved environment; optionally send the first prompt.
+
+    The folder is passed with the app's own "new session here" link, so no file dialog is used.
+    Without --prompt the result is a draft: the app creates a session only when its first message is sent.
+    """
+    if worktree or branch:
+        raise not_automatable("sessions new --worktree/--branch",
+                              "the Worktree and branch controls have no shortcut and no link parameter",
+                              "open the new-session screen (this command without those options), toggle Worktree "
+                              "or pick the branch, then type the prompt.")
+    if prefill and not prompt:
+        raise CliError("usage_error", "--prefill needs --prompt. Nothing was opened.", exit_code=2)
+    chosen = [_existing(f, "Folder", True) for f in folders]
+    source = "folder" if chosen else None
+    preset = None
+    if project_ref:
+        chosen.append(_existing(_pick_project(project_ref), "Project folder", True))
+        source = "project"
+    if preset_ref:
+        preset = _pick_preset(preset_ref)
+        if not preset.get("cwd"):
+            raise CliError("preset_has_no_folder", f"The saved environment '{preset.get('name')}' ({preset.get('kind')}) has no local folder.",
+                           hint="Pick it on the new-session screen with --environment N instead.")
+        chosen.append(_existing(preset["cwd"], "Saved environment folder", True))
+        source = "preset"
+    chosen = list(dict.fromkeys(chosen))
+    files_ = [_existing(f, "File", False) for f in attach]
+    if chosen or files_ or prefill:
+        steps = [("link", _new_session_link(chosen, files_, prompt if prefill else "")), ("wait", 1.5)]
+        route = "link"
+    else:
+        steps = [("focus",), ("wait", 0.6), ui.shortcut("new-session"), ("wait", 0.8)]
+        route = "shortcut"
     if env_n:
         steps += [ui.shortcut(f"environment-{env_n}"), ("wait", 0.4)]
     if model_item:
         steps += [ui.shortcut("model-menu"), ("wait", 0.3), ui.shortcut(f"menu-item-{model_item}"), ("wait", 0.3)]
-    if prompt:
+    sending = bool(prompt) and not prefill
+    if sending:
         steps += _send_steps(prompt)
-    return ui.perform("sessions new", steps, dry_run=_state["dry_run"])
+    known = {r["sessionId"] for r in store.load_records()} if store.sessions_root().is_dir() else set()
+    result = ui.perform("sessions new", steps, dry_run=_state["dry_run"])
+    trust = {f: store.workspace_trusted(f) for f in chosen}
+    result.update(route=route, folders=chosen, chosen_by=source, files=files_, prompt_sent=sending and result["executed"],
+                  workspace_trusted=trust, workspace_trust_source="claude_code_record",
+                  session_created=False, session_id=None)
+    if preset:
+        result["preset"] = {"name": preset.get("name"), "model": preset.get("model"), "effort": preset.get("effort"),
+                            "note": "Only the preset's folder is applied by the link; its model and effort are not."}
+    notes = []
+    if any(v is False for v in trust.values()):
+        notes.append("The folder is not recorded as trusted: the app will ask 'Trust this workspace?' and a person has "
+                     "to answer. Until then the session shows needs_input with no pending tool call.")
+    elif chosen:
+        notes.append("workspace_trusted comes from Claude Code's record. Claude Desktop keeps its own decision and can "
+                     "still ask 'Trust this workspace?' for a folder it has not started a session in; a person answers it.")
+    if files_:
+        notes.append("--file is passed to the app's link, but a live check did not see the attachment on the "
+                     "new-session screen: confirm it in the app before relying on it.")
+    if not result["executed"]:
+        return result
+    if not sending:
+        result["draft"] = True
+        notes.append("This is a draft: the app creates the session when the first message is sent (send it with "
+                     "'sessions new ... --prompt', or type it). Nothing is listed by 'sessions list' until then.")
+    else:
+        def created():
+            for r in store.load_records():
+                if r["sessionId"] not in known and (not chosen or r.get("cwd") in chosen or r.get("originCwd") in chosen):
+                    return r
+            return None
+        rec = store.wait_for(created, wait_session, 1.0)
+        if rec:
+            result.update(session_created=True, session_id=rec["sessionId"], verified=True)
+            notes.append("The new session exists; pass its id with -s to the other commands.")
+        else:
+            result["verified"] = False
+            notes.append(f"No new session appeared within {wait_session:g} seconds. The prompt may still be in the "
+                         "message box or the app may be showing a dialog: run 'window dialogs' or 'window screenshot' "
+                         "before retrying.")
+    result["note"] = " ".join(notes) or result.get("note")
+    return result
+
+
+@cmd(sessions, "workspaces")
+@click.option("-q", "--query", default="", help="Only entries whose name or folder contains this text.")
+def sessions_workspaces(query):
+    """Everything 'sessions new' can start in: project folders, saved environments and trusted folders."""
+    rows: dict[str, dict] = {}
+    for pr in project.list_projects():
+        rows[pr["cwd"]] = {"folder": pr["cwd"], "name": pr["name"], "kinds": ["project"], "sessions": pr["sessions"],
+                           "last_activity_at": pr["last_activity_at"], "preset": None}
+    for ps in store.presets():
+        if not ps.get("cwd"):
+            continue
+        row = rows.setdefault(ps["cwd"], {"folder": ps["cwd"], "name": Path(ps["cwd"]).name, "kinds": [], "sessions": 0,
+                                          "last_activity_at": ps.get("last_used_at"), "preset": None})
+        row["kinds"].append("preset")
+        row["preset"] = ps.get("name")
+    for folder in store.trusted_folders():
+        row = rows.setdefault(folder, {"folder": folder, "name": Path(folder).name, "kinds": [], "sessions": 0,
+                                       "last_activity_at": None, "preset": None})
+        row["kinds"].append("trusted")
+    out = []
+    for row in rows.values():
+        row["exists"] = Path(row["folder"]).is_dir()
+        row["trusted"] = store.workspace_trusted(row["folder"])
+        row["start_with"] = f"sessions new --folder {shlex.quote(row['folder'])}"
+        if not query or query.lower() in row["folder"].lower() or query.lower() in (row["preset"] or "").lower():
+            out.append(row)
+    out.sort(key=lambda r: r["last_activity_at"] or "", reverse=True)
+    environments = [p for p in store.presets() if not p.get("cwd")]
+    return {"count": len(out), "workspaces": out, "environments_without_folder": environments}, \
+        _human([{k: r[k] for k in ("name", "folder", "kinds", "sessions", "trusted", "exists")} for r in out])
 
 
 def _simple_ui(group, name, shortcut_name, doc, needs_session=True):
@@ -532,9 +842,36 @@ def sessions_presets():
 
 
 @cmd(sessions, "usage", session=True)
-def sessions_usage():
-    """Cost, tokens and context size of a session."""
-    return _conv().usage()
+@click.option("--total", is_flag=True, help="Add up every session instead of reading one.")
+@click.option("--project", "proj", default="", help="With --total: only sessions in this folder (name or path part).")
+@click.option("--all", "include_archived", is_flag=True, help="With --total: include archived sessions.")
+def sessions_usage(total, proj, include_archived):
+    """Cost, tokens and context size of a session, or the total over all sessions.
+
+    A value the files do not hold is null, not 0: 'cost_known' false means unknown, not free.
+    """
+    if not total:
+        return _conv().usage()
+    rows, cost, unknown = [], 0.0, 0
+    tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
+    for row in store.list_sessions(project=proj, include_archived=include_archived):
+        u = _conv(store.find_record(row["id"])).usage()
+        if u["cost_known"]:
+            cost += u["cost_usd"]
+        else:
+            unknown += 1
+        for k in tokens:
+            tokens[k] += (u["tokens"] or {}).get(k, 0)
+        rows.append({"id": row["id"], "title": row["title"], "project": row["project"], "cost_usd": u["cost_usd"],
+                     "cost_known": u["cost_known"], "tokens": u["tokens"], "usage_source": u["usage_source"]})
+    rows.sort(key=lambda r: r["cost_usd"] or 0, reverse=True)
+    known = len(rows) - unknown
+    return {"sessions": len(rows), "cost_usd": round(cost, 6) if known else None, "sessions_with_known_cost": known,
+            "sessions_with_unknown_cost": unknown, "cost_is_complete": unknown == 0 and bool(rows), "tokens": tokens,
+            "by_session": rows,
+            "note": ("No session in this selection has a recorded cost: the total is unknown (null), not zero." if rows and not known
+                     else "cost_usd adds up only the sessions whose cost is recorded." if unknown else "")}, \
+        _human([{k: r[k] for k in ("id", "title", "cost_usd", "usage_source")} for r in rows])
 
 
 @cmd(sessions, "lineage", session=True)
@@ -767,7 +1104,8 @@ def chat_wait(timeout, after_index):
     return transcript.public_message(last)
 
 
-def _send_steps(text: str, focus: bool = True, send: str = "send", repeat_send: bool = False) -> list:
+def _send_steps(text: str, focus: bool = True, send: str = "send", repeat_send: bool = False,
+                append: bool = False) -> list:
     """Type text into the message box and send it.
 
     Opening a session does not move keyboard focus: if the Browser address bar or the Terminal
@@ -775,11 +1113,17 @@ def _send_steps(text: str, focus: bool = True, send: str = "send", repeat_send: 
     pressed first, and the run stops before pasting when the OS reports that a page, not a text
     field, still has focus. Both are mitigations, not proof; callers verify the transcript.
 
+    The message box must be empty before the paste (unless append) and must hold the text after
+    it; both are checked where the OS can read the field, so a paste that arrives as a stray letter
+    is not sent.
+
     repeat_send presses the send key twice: for slash commands the first Enter only picks the
     command from the autocomplete list.
     """
     lead = [ui.shortcut("focus-prompt"), ("wait", 0.3)] if focus else []
-    steps = lead + [("text_focus",), ("paste", text), ("wait", 0.2), ("text_focus",), ui.shortcut(send)]
+    empty = [] if append else [("composer_empty",)]  # a leftover from a failed send would be sent twice
+    steps = [("no_dialog",)] + lead + [("text_focus",)] + empty + [("paste", text), ("wait", 0.2), ("verify_paste", text),
+                                                 ("text_focus",), ui.shortcut(send)]
     if repeat_send:
         steps += [("wait", 0.4), ("text_focus",), ui.shortcut(send)]
     return steps
@@ -858,11 +1202,30 @@ def _confirm_command(rec: dict, result: dict, marks: dict, command: str, timeout
     return result
 
 
-def _find_prompt(rec: dict, text: str, after: int) -> dict | None:
-    """The user message with exactly this text that was recorded after message index `after`."""
+_REMINDERS = re.compile(r"^(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.DOTALL)
+
+
+def _typed_text(recorded: str) -> str:
+    """A recorded prompt without what the app puts in front of it.
+
+    The first message of a forked session is recorded as <system-reminder>...</system-reminder> + the
+    typed text, so the record never equals what was typed.
+    """
+    return _REMINDERS.sub("", get_backend().normalize_newlines(recorded), count=1).strip()
+
+
+def _find_prompt(rec: dict, text: str, after: int, appended: bool = False) -> dict | None:
+    """The user message with exactly this text that was recorded after message index `after`.
+
+    appended: the text was added to what the message box already held, so the recorded message
+    ends with it instead of being equal to it.
+    """
     want = get_backend().normalize_newlines(text).strip()
     for m in _conv(rec).messages:
-        if m["index"] > after and m["role"] == "user" and get_backend().normalize_newlines(m["text"]).strip() == want:
+        if m["index"] <= after or m["role"] != "user":
+            continue
+        got = _typed_text(m["text"])
+        if get_backend().normalize_newlines(m["text"]).strip() == want or got == want or (appended and got.endswith(want)):
             return m
     return None
 
@@ -938,7 +1301,8 @@ def _misdelivery(rec: dict, text: str, after: int) -> dict:
 @click.option("--verify-timeout", default=20.0, show_default=True,
               help="Seconds to wait for the exact prompt to appear in the session's transcript.")
 @click.option("--no-verify", is_flag=True, help="Do not check that the prompt was recorded.")
-def chat_send(text, wait_s, verify_timeout, no_verify):
+@click.option("--append", is_flag=True, help="Send even when the message box already holds text (it is sent together).")
+def chat_send(text, wait_s, verify_timeout, no_verify, append):
     """Send a prompt to a session, then confirm the exact text was recorded there.
 
     Fails with 'prompt_not_delivered' when the transcript does not show the exact prompt.
@@ -951,10 +1315,10 @@ def chat_send(text, wait_s, verify_timeout, no_verify):
     rec = _rec()
     before = len(_conv(rec).messages)
     queue_before = _queue_texts(rec)
-    result = _ui("chat send", _send_steps(text))
+    result = _ui("chat send", _send_steps(text, append=append))
     if not result["executed"] or no_verify:
         return result
-    prompt = store.wait_for(lambda: _find_prompt(rec, text, before), verify_timeout, 1.0)
+    prompt = store.wait_for(lambda: _find_prompt(rec, text, before, append), verify_timeout, 1.0)
     if prompt is None:
         if _queued(rec, text, queue_before):
             result.update(verified=True, delivered="queued",
@@ -977,6 +1341,9 @@ def chat_send(text, wait_s, verify_timeout, no_verify):
                 details=detail)
     result.update(verified=True, delivered="recorded", prompt_index=prompt["index"],
                   note="The exact prompt is in the session's transcript.")
+    if append and _typed_text(prompt["text"]) != get_backend().normalize_newlines(text).strip():
+        result.update(sent_text=_typed_text(prompt["text"]),
+                      note="The message box already held text: it was sent together with the prompt (see sent_text).")
     if wait_s:
         def replied():
             done, reply = _turn_reply(rec, prompt["index"])
@@ -1065,6 +1432,66 @@ def chat_compact():
     return _confirm_command(rec, _ui("chat compact", _send_steps("/compact", repeat_send=True)), marks, "compact", 20.0)
 
 
+@cmd(chat, "composer", session=True, tag=UI_TAG)
+@click.option("--no-focus", is_flag=True, help="Send no key at all: read whatever field has focus right now.")
+def chat_composer(no_focus):
+    """Read what is typed in the message box (not sent yet).
+
+    'text' is null when the OS cannot read the field (only macOS can today). With --no-focus nothing is
+    pressed and no session is opened: the message box of the session on screen is read from the window.
+    """
+    if no_focus:
+        b = get_backend()
+        if _state["dry_run"]:
+            return {"action": "chat composer", "dry_run": True, "executed": False, "steps": [{"do": "read_window"}]}
+        boxes = dialogs.message_boxes(b.window_nodes())
+        how = "window"
+        if not boxes:  # no readable window, or no message box in it: fall back to the focused field
+            ctx = b.focused_context()
+            ours = bool(ctx.get("page_urls")) and not ui._foreign_page(ctx) and ctx.get("role") == "AXTextArea"
+            boxes = [ctx["value"]] if ours and isinstance(ctx.get("value"), str) else []
+            how = "focused_field"
+        text = boxes[0] if boxes else None
+        return {"action": "chat composer", "executed": True, "dry_run": False, "method": "read-only", "read_from": how,
+                "text": text, "readable": text is not None, "empty": (not text.strip()) if text is not None else None,
+                "message_boxes": len(boxes), "all_texts": boxes if len(boxes) > 1 else None,
+                "note": "This is the message box of the session the app shows now; no key was pressed." if text is not None
+                else "No message box could be read: the app is not running, not showing a session, or this OS "
+                     "(or a missing input permission) does not allow reading the window."}
+    out = _ui("chat composer", [ui.shortcut("focus-prompt"), ("wait", 0.3), ("text_focus",), ("read_focus",)])
+    return _composer_result(out)
+
+
+def _composer_result(out: dict) -> dict:
+    if out.get("executed"):
+        text = out.pop("composer", None)
+        out.update(text=text, readable=text is not None, empty=(not text.strip()) if text is not None else None,
+                   verified=text is not None,
+                   note="This is the text in the message box." if text is not None else
+                   "The message box got focus, but this OS does not let its text be read.")
+    return out
+
+
+@cmd(chat, "clear-composer", session=True, tag=UI_TAG)
+def chat_clear_composer():
+    """Empty the message box (select all, delete), for example after a send that stopped half way.
+
+    Only unsent text is removed; nothing in the conversation changes. 'verified' is true when the box
+    reads empty afterwards, null when the OS cannot read it.
+    """
+    steps = [ui.shortcut("focus-prompt"), ("wait", 0.3), ("text_focus",)]
+    out = _ui("chat clear-composer", steps + [ui.shortcut("select-all"), ui.shortcut("delete-selection"),
+                                              ("wait", 0.3), ("text_focus",), ("read_focus",)])
+    if out.get("executed"):
+        after = out.pop("composer", None)
+        out.update(text_after=after, cleared=(not after.strip()) if after is not None else None,
+                   verified=(not after.strip()) if after is not None else None,
+                   note="The message box is empty." if after is not None and not after.strip() else
+                   ("The message box still holds text: look at the app." if after else
+                    "Select-all and delete were sent, but this OS does not let the message box be read."))
+    return out
+
+
 _simple_ui(chat, "stop", "stop", "Stop / interrupt Claude's response.")
 _simple_ui(chat, "view-mode", "cycle-view-mode", "Cycle the transcript view (Normal, Thinking, Verbose).")
 _simple_ui(chat, "accept-suggestion", "accept-suggestion", "Accept the suggested prompt in an empty prompt box.")
@@ -1106,7 +1533,10 @@ def chat_plan_mode():
 
 
 MSG_MENU = "it is a hover action on a message, with no shortcut, link or file route"
-_na(chat, "attach", "attaching uses the + menu's native file dialog or drag and drop", "click + > Add files or photos, or drop the file on the prompt box.", "Attach a file or image.", args=("path",))
+_na(chat, "attach", "attaching to an existing session uses the + menu's native file dialog or drag and drop",
+    "click + > Add files or photos, or drop the file on the prompt box. For a NEW session, 'sessions new --folder <dir> --file <path>' "
+    "attaches the file through the app's own link; in an existing session 'chat mention <path>' refers to a file in the folder.",
+    "Attach a file or image.", args=("path",))
 _na(chat, "retry", MSG_MENU, "hover the reply and choose Retry.", "Retry a response.", args=("message",))
 _na(chat, "edit", MSG_MENU, "hover your message and choose Edit message.", "Edit a sent message.", args=("message",))
 _na(chat, "rewind", MSG_MENU, "hover your message and choose Rewind to here. 'chat checkpoints' lists what can be restored.", "Rewind the session to an earlier message.", args=("message",))
@@ -1238,8 +1668,9 @@ _na(approvals, "deny", "the Deny button is on the request card, which has no sho
 def changes_files(scope, base, subdir):
     """Changed files with added / removed line counts."""
     rec = _rec()
-    rows = gitops.changed_files(_cwd(rec, subdir), scope, base or rec.get("sourceBranch"))
-    return {"scope": scope, "count": len(rows), "added": sum(r["added"] for r in rows),
+    repo = _repo(rec, subdir)
+    rows = gitops.changed_files(repo, scope, base or rec.get("sourceBranch"))
+    return {"scope": scope, "repository": repo, "count": len(rows), "added": sum(r["added"] for r in rows),
             "removed": sum(r["removed"] for r in rows), "files": rows}, _human(rows) if rows else "No changes"
 
 
@@ -1252,8 +1683,9 @@ def changes_files(scope, base, subdir):
 def changes_diff(scope, path, context, base, subdir):
     """The diff the Changes pane shows."""
     rec = _rec()
-    text = gitops.diff(_cwd(rec, subdir), scope, path, context, base or rec.get("sourceBranch"))
-    return {"scope": scope, "path": path, "empty": not text.strip(), "diff": text}, text or "No changes"
+    repo = _repo(rec, subdir)
+    text = gitops.diff(repo, scope, path, context, base or rec.get("sourceBranch"))
+    return {"scope": scope, "repository": repo, "path": path, "empty": not text.strip(), "diff": text}, text or "No changes"
 
 
 @cmd(changes, "discard", session=True)
@@ -1261,8 +1693,9 @@ def changes_diff(scope, path, context, base, subdir):
 @click.option("--yes", is_flag=True, help="Confirm: uncommitted edits to these files are lost.")
 def changes_discard(paths, yes):
     """Discard uncommitted changes to tracked files (revert)."""
-    cwd = _cwd()
+    _cwd()
     _confirm(yes, f"Discarding uncommitted changes to {len(paths)} file(s)")
+    cwd = _repo()
     done = gitops.discard(cwd, list(paths))
     return {"discarded": done, "skipped_untracked": [p for p in paths if p not in done]}
 
@@ -1421,34 +1854,35 @@ _simple_ui(browser, "select-element", "select-element", "Start element selection
 ADDR = "the Browser pane's toolbar (address bar, reload, back, forward) has no shortcut, and the pane is driven by the session itself"
 _na(browser, "navigate", ADDR, "type the URL in the Browser pane's address bar, or ask the session: chat send \"open <url> in the browser pane\".", "Navigate the Browser pane to a URL.", args=("url",))
 _na(browser, "reload", ADDR, "click Reload in the Browser pane.", "Reload the page.")
-_na(browser, "screenshot", ADDR, "ask the session to take a screenshot; saved ones are listed by 'browser screenshots'.", "Capture a screenshot.")
+_na(browser, "screenshot", ADDR, "ask the session to take a screenshot; saved ones are listed by 'browser screenshots'. "
+    "For a picture of the whole app window use 'window screenshot'.", "Capture a screenshot of the page in the Browser pane.")
 
 
 # ------------------------------------------------------------------------ git
 @cmd(git, "status", session=True)
 def git_status():
     """Branch, ahead / behind and changed files."""
-    return gitops.status(_cwd())
+    return gitops.status(_repo())
 
 
 @cmd(git, "branches", session=True)
 def git_branches():
     """Current branch and local branches."""
-    return gitops.branches(_cwd())
+    return gitops.branches(_repo())
 
 
 @cmd(git, "log", session=True)
 @click.option("-n", "--limit", default=10, show_default=True)
 def git_log(limit):
     """Recent commits."""
-    rows = gitops.log(_cwd(), limit)
+    rows = gitops.log(_repo(), limit)
     return {"count": len(rows), "commits": rows}, _human([{"sha": r["sha"][:8], "date": r["date"], "subject": r["subject"]} for r in rows])
 
 
 @cmd(git, "worktrees", session=True)
 def git_worktrees():
     """Git worktrees of the session's repository."""
-    rows = gitops.worktrees(_cwd())
+    rows = gitops.worktrees(_repo())
     return {"count": len(rows), "worktrees": rows}, _human(rows)
 
 
@@ -1457,7 +1891,7 @@ def git_worktrees():
 @click.option("--all", "add_all", is_flag=True, help="Stage all changes first.")
 def git_commit(message, add_all):
     """Commit changes in the session folder."""
-    return gitops.commit(_cwd(), message, add_all)
+    return gitops.commit(_repo(), message, add_all)
 
 
 @cmd(git, "push", session=True)
@@ -1465,8 +1899,9 @@ def git_commit(message, add_all):
 @click.option("--yes", is_flag=True, help="Confirm: this publishes commits to the remote.")
 def git_push(remote, yes):
     """Push the current branch."""
-    cwd = _cwd()
+    _cwd()
     _confirm(yes, "Pushing to a remote")
+    cwd = _repo()
     return gitops.push(cwd, remote)
 
 
@@ -1477,8 +1912,9 @@ def git_push(remote, yes):
 @click.option("--yes", is_flag=True, help="Confirm: this creates a public pull request.")
 def git_pr_create(title, body, draft, yes):
     """Create a pull request with the GitHub CLI."""
-    cwd = _cwd()
+    _cwd()
     _confirm(yes, "Creating a pull request")
+    cwd = _repo()
     args = ["pr", "create", "--title", title, "--body", body] + (["--draft"] if draft else [])
     return {"url": gitops.gh(cwd, *args).strip().splitlines()[-1]}
 
@@ -1486,7 +1922,7 @@ def git_pr_create(title, body, draft, yes):
 @cmd(git, "pr-status", session=True)
 def git_pr_status():
     """Pull request and CI status for the current branch."""
-    out = gitops.gh(_cwd(), "pr", "view", "--json", "number,title,state,url,isDraft,statusCheckRollup,mergeable")
+    out = gitops.gh(_repo(), "pr", "view", "--json", "number,title,state,url,isDraft,statusCheckRollup,mergeable")
     return json.loads(out)
 
 
@@ -1587,6 +2023,37 @@ def shortcuts_list(area):
     return {"os": get_backend().name, "count": len(rows), "shortcuts": rows}, _human([{k: r[k] for k in ("name", "this_os", "description")} for r in rows])
 
 
+@cmd(shortcuts_g, "set")
+@click.argument("name")
+@click.argument("combo")
+def shortcuts_set(name, combo):
+    """Use another key for a named shortcut, for when an app update moved it (stored by the CLI only).
+
+    COMBO is in macOS notation and is translated per OS, for example: shortcuts set toggle-diff cmd+shift+g
+    """
+    from cli_anything.claude_desktop.core import overrides
+    if name not in shortcuts.SHORTCUTS:
+        raise CliError("unknown_shortcut", f"Unknown shortcut '{name}'.", hint="Run 'shortcuts list' for the names.")
+    keys = [k.strip().lower() for k in combo.split("+")]
+    if not combo.strip() or not all(keys):
+        raise CliError("bad_combo", f"'{combo}' is not a key combination.", hint="Write it like cmd+shift+g or ctrl+`.", exit_code=2)
+    overrides.set_shortcut(name, "+".join(keys))
+    return {"name": name, "combo": "+".join(keys), "this_os": get_backend().translate_combo("+".join(keys)),
+            "default": shortcuts.SHORTCUTS[name][0], "stored_in": str(overrides.path())}
+
+
+@cmd(shortcuts_g, "reset")
+@click.argument("name", required=False)
+def shortcuts_reset(name):
+    """Go back to the default key for one shortcut, or for all of them."""
+    from cli_anything.claude_desktop.core import overrides
+    data = overrides.load()
+    removed = [name] if name and name in data["shortcuts"] else ([] if name else sorted(data["shortcuts"]))
+    for n in removed:
+        overrides.set_shortcut(n, None)
+    return {"reset": removed, "still_overridden": sorted(overrides.load()["shortcuts"])}
+
+
 @cmd(shortcuts_g, "press", tag=UI_TAG)
 @click.argument("name")
 def shortcuts_press(name):
@@ -1609,6 +2076,54 @@ _na(shortcuts_g, "palette", "the command palette / go-to-file box has no documen
 def window_state():
     """Window bounds, maximized / full-screen flags and pane layout (from app state files)."""
     return store.window_state()
+
+
+@cmd(window, "screenshot", tag="[screen capture]")
+@click.option("-o", "--output", default=None, type=click.Path(), help="PNG file to write (default: a new file in the system temp folder).")
+@click.option("--overwrite", is_flag=True)
+def window_screenshot(output, overwrite):
+    """Save a picture of the Claude Desktop window, to show a person what is on screen.
+
+    macOS captures only the app window (needs Screen Recording permission); Windows and Linux capture the screen.
+    """
+    import tempfile
+    path = Path(output).expanduser() if output else Path(tempfile.gettempdir()) / f"claude-desktop-{int(time.time())}.png"
+    if path.suffix.lower() != ".png":
+        raise CliError("bad_output", "The screenshot is a PNG: give a file name ending in .png.", exit_code=2)
+    if path.exists() and not overwrite:
+        raise CliError("file_exists", f"{path} already exists.", hint="Pass --overwrite or another name.")
+    if not path.parent.is_dir():
+        raise CliError("folder_missing", f"Folder not found: {path.parent}")
+    if _state["dry_run"]:
+        return {"path": str(path), "captured": False, "dry_run": True}
+    info = get_backend().screenshot_window(path)
+    info.update(path=str(path.resolve()), size=path.stat().st_size, captured=True, dry_run=False)
+    return info
+
+
+@cmd(window, "dialogs", tag="[reads the window]")
+def window_dialogs():
+    """Dialogs and prompts the app window is showing: title, text, buttons, choices and the selected one.
+
+    Covers what the session files do not record (workspace trust, model safeguard choice, native panels).
+    Read-only: nothing is clicked. Permission choices stay with a person.
+    """
+    out = _window_dialogs()
+    return out, (_human(out["dialogs"]) if out["dialogs"] else (out.get("detail") or "No dialog is showing"))
+
+
+@cmd(window, "find", tag="[reads the window]")
+@click.argument("text")
+@click.option("--limit", default=50, show_default=True)
+def window_find(text, limit):
+    """Find text that is visible in the app window right now (labels, buttons, messages)."""
+    b = get_backend()
+    nodes = b.window_nodes()
+    if nodes is None:
+        raise CliError("window_not_readable", f"The app window cannot be read on {b.display_name} right now.",
+                       hint=b.ui_permission_status().get("detail") or b.ui_permission_note)
+    rows = dialogs.find_text(nodes, text, limit)
+    return {"query": text, "count": len(rows), "matches": rows}, _human(rows)
 
 
 _simple_ui(window, "close-pane", "close-pane", "Close the focused pane.", needs_session=False)

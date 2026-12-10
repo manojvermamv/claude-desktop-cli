@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?logo=python&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f)
 ![JSON](https://img.shields.io/badge/output---json%20everywhere-2ea44f)
-![Tests](https://img.shields.io/badge/tests-174%20passed%20on%20macOS-2ea44f)
+![Tests](https://img.shields.io/badge/tests-213%20passed%20on%20macOS-2ea44f)
 [![CI](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/manojvermamv/claude-desktop-cli/actions/workflows/ci.yml)
 ![Status](https://img.shields.io/badge/status-early%20release-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -148,6 +148,15 @@ pip install -e "claude-desktop/agent-harness[ui]"
 | See pages opened in the Browser pane | `browser history -s <session>` |
 | See the task list and background work | `tasks todos -s <session>`, `tasks background -s <session>` |
 | Check cost and token use | `sessions usage -s <session>` |
+| Start a session in a folder or project | `sessions new --folder ~/code/app --prompt "audit this"`, `sessions new --project app` |
+| See where a session can start | `sessions workspaces` |
+| Find out why a session waits | `sessions status -s <session> --dialogs` |
+| Read the dialog the app is showing | `window dialogs` |
+| Show a person what is on screen | `window screenshot -o window.png` |
+| Read or empty the message box | `chat composer --no-focus`, `chat clear-composer -s <session>` |
+| Check the CLI still fits after an app update | `app compat` |
+| Repair what an update changed | `app compat --fix`, `shortcuts set toggle-diff cmd+shift+g` |
+| Total cost over all sessions | `sessions usage --total` |
 | Send a prompt (key presses) | `chat send -s <session> "run the tests" --wait 300` |
 | Preview key presses without sending | `--dry-run chat send -s <session> "hello"` |
 
@@ -171,13 +180,13 @@ Every command's `--help` shows which route it uses.
 
 ## Command groups
 
-146 commands in 17 groups. Run `cli-anything-claude-desktop <group> --help` for details.
+155 commands in 17 groups. Run `cli-anything-claude-desktop <group> --help` for details.
 
 | Group | Covers |
 |---|---|
-| `app` | Install check, paths, logs, launch, focus |
-| `sessions` | List, search, filter, show, status, usage, export, switch, new |
-| `chat` | Read, find, copy, export, tool calls, send, stop, model, effort |
+| `app` | Install check, compatibility check after an app update, paths, logs, launch, focus |
+| `sessions` | List, search, filter, show, status (with the reason for a wait), usage, export, switch, new (in a folder, project or saved environment), workspaces |
+| `chat` | Read, find, copy, export, tool calls, send, stop, model, effort, read and clear the message box |
 | `side-chat` | Open, ask, close, list related sessions |
 | `approvals` | Pending requests, details, past decisions |
 | `changes` | Changed files, diff, discard |
@@ -188,8 +197,8 @@ Every command's `--help` shows which route it uses.
 | `tasks` | Task list, plan, background tasks, subagents, scheduled tasks |
 | `connectors` | Connector (MCP) calls and logs |
 | `notifications` | Sessions that need attention |
-| `shortcuts` | Shortcut table per OS, press a shortcut |
-| `window` | Window state, close pane, leave split view |
+| `shortcuts` | Shortcut table per OS, press a shortcut, set another key for a moved shortcut |
+| `window` | Window state, screenshot, dialogs on screen, find visible text, close pane, leave split view |
 | `project` | Project info, instructions, memory |
 | `repl` | Interactive prompt (also the default with no arguments) |
 
@@ -205,11 +214,16 @@ Commands tagged `[UI automation]` stop with a clear error, and send nothing, whe
 |---|---|
 | macOS has not granted Accessibility permission to the program running the command | `ui_permission_missing` |
 | Claude Desktop is not the frontmost app (macOS) | `app_not_frontmost` |
-| The mouse pointer is in a screen corner (the input library's emergency stop) | `ui_failsafe` |
+| The mouse pointer is in a screen corner (the input library's emergency stop); checked before the first key | `ui_failsafe` |
+| The message box already holds text (macOS; pass `--append` to add to it) | `composer_not_empty` |
+| After the paste the message box does not hold the text (macOS); Enter is not pressed | `paste_not_applied` |
+| The window shows a dialog that takes the keyboard, such as "Trust this workspace?" (macOS) | `blocked_by_dialog` |
 
 Commands that type into the message box first press the app's own "Focus the message box" shortcut (`Cmd+Shift+H`, `Ctrl+Shift+H` on Windows and Linux), because opening a session does not move keyboard focus away from the Browser address bar or the Terminal pane.
 
 `chat send` goes further: after sending, it waits for the **exact** prompt to appear in that session's transcript. If something else was recorded, it fails with `prompt_not_delivered` and shows what was recorded instead. With `--wait`, a missing reply is exit code 5, never a success.
+
+An error raised after text was pasted says so and carries `details.typed`, `details.sent` and `details.steps_done`; run `chat clear-composer` before retrying.
 
 Other key-press commands return `"verified": null`: the keys were sent, but the CLI cannot confirm the effect from files.
 
@@ -363,7 +377,7 @@ python -m pytest -m "not real_app and not real_display and not needs_clipboard" 
 CLI_ANYTHING_FORCE_INSTALLED=1 python -m pytest -v -s                             # full local run
 ```
 
-Latest result on macOS: **174 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
+Latest result on macOS: **213 passed, 2 skipped**. The two skipped tests press keys in the app window and are opt-in (`CLAUDE_DESKTOP_UI_E2E=1`).
 
 Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claude_desktop/tests/TEST.md).
 
@@ -372,6 +386,11 @@ Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claud
 ## Known limits
 
 - **UI automation is only partly proven live, and only on macOS.** Six independent reviews ([v1.0.0](REVIEW.md), [v1.1.0](REVIEW-1.1.0.md), [v1.2.0](REVIEW-1.2.0.md), [v1.3.0](REVIEW-1.3.0.md), [v1.4.0](REVIEW-1.4.0.md), [v1.5.0](REVIEW-1.5.0.md)) ran commands against the real app. These worked live: `sessions switch`, `sessions new`, `sessions next/previous`, `chat send` (exact Unicode prompt, verified, also from Browser address bar, Terminal and Changes focus), `chat stop`, `chat mention`, `chat slash context`, `chat compact`, `chat queue-add` (queued in the app), `chat view-mode`, `side-chat open/close`, `browser select-element`, `window close-pane`, `app focus`, `shortcuts show`, the model and permission menus, and the Changes, Terminal and Browser pane toggles. The rest are dry-run only.
+- **v1.6.0 was reviewed live once** ([REVIEW-1.6.0.md](REVIEW-1.6.0.md), app 18.57950.2). The folder link, `--project`, `--prefill`, the message-box commands, the paste check, `window dialogs` on a real trust dialog, `window screenshot`, `app compat` and `shortcuts set` worked. The fixes made after that review (`blocked_by_dialog`, the stricter paste check, `--append` verification, permission-card detection) have not run live.
+- **Claude Desktop asks "Trust this workspace?" on its own terms.** `workspace_trusted` comes from Claude Code's record and does not predict the app's dialog. `sessions new --prompt` stops with `blocked_by_dialog` when it appears; a person answers it, then the command is run again.
+- **`sessions new --file` is unconfirmed.** The app accepts the parameter, but the live check saw no attachment on the new-session screen.
+- **The trust flag is read from `~/.claude.json`**, a file that can also hold account details or an API key. Only `projects.<folder>.hasTrustDialogAccepted` is taken from it.
+- **Dialogs are readable only on macOS**, and only with Accessibility permission. Elsewhere `needs_input_reasons` says `app_dialog_or_unknown` and `window screenshot` is the way to look. Trust and model-safeguard choices are never clicked by the CLI.
 - **Keyboard focus is checked only on macOS.** Before typing and before every Enter, the CLI reads which control has focus and stops with `composer_not_focused` when it is a page, or a field on a web page (or in a frame of one) in the Browser pane. It cannot tell the message box from another text field of Claude's own interface, and on Windows and Linux it cannot read focus at all. `chat send` still verifies the transcript afterwards.
 - **A queued message may be invisible to the CLI.** The app can hold a queued message without writing it to the transcript. `chat queue-add` then returns `verified: null`, `delivered: "unknown"`: look at the app before sending again.
 - **`chat compact` may return `verified: null`** while compaction is still running, because the app records the command when it finishes.
@@ -379,11 +398,11 @@ Plan and full results: [TEST.md](claude-desktop/agent-harness/cli_anything/claud
 - **`chat effort` did not open the effort menu** in the live check on app 18.57950.1. Treat it as not working there.
 - **`shortcuts show` opens a page under Settings** in current app versions. It changes nothing, but be aware of it.
 - **Approval history cannot tell "allowed once" from "always allow".** The app's stored value was `user_permanent` for a request that was allowed once.
-- **35 actions cannot be scripted** (retry, edit, rewind, fork, rename, archive, delete, attach and others). Their commands fail with a clear message.
+- **35 actions cannot be scripted** (retry, edit, rewind, fork, rename, archive, delete, deny, attach to an existing session, the Worktree and branch controls and others). Their commands fail with a clear message.
 - **Windows and Linux are untested on real machines.** Their file paths come from documentation.
 - **The "unread" mark is not available**, and "needs input" is inferred, so it can lag by a few seconds.
 - **Cloud and SSH sessions are not listed.**
-- **The app's file formats are internal** and can change with any app update.
+- **The app's file formats are internal** and can change with any app update. Run `app compat` after an update: it checks the files, the app's links and field names and the message box, and names the commands a change affects. It cannot check keyboard shortcuts. `app compat --fix` repairs a renamed record field or message box by itself; a moved shortcut is set with `shortcuts set`. A change in how transcripts are written, or a removed link, still needs a new CLI release.
 
 Full coverage table (113 actions): [CLAUDE_DESKTOP.md](claude-desktop/agent-harness/CLAUDE_DESKTOP.md).
 

@@ -348,3 +348,25 @@ The sixth review (`REVIEW-1.5.0.md`) ran v1.5.0 live and passed all three of its
 | Skipped | 2 (`TestRealDisplay`, opt-in) |
 
 New test (`TestReview150`): the reported pre-paste role is the first focus sample, and all samples are listed in order.
+
+### v1.6.0 (2026-12-10): fixes from a field report on v1.5.1
+
+| | Count |
+|---|---|
+| Collected | 215 |
+| Passed | 213 |
+| Skipped | 2 (`TestRealDisplay`, opt-in) |
+
+New tests (`TestReport151`): a new session in a folder uses the app's link and needs no key; project, preset, file and prefill options; draft, trust and the created session id are reported; `sessions workspaces`; reasons and start time for `needs_input`, including an untrusted folder and an unknown dialog; dialogs read from a window tree; the fork prefix; the fail-safe check before typing; the message after an abort; a filled message box and a lost paste stop the send; reading and clearing the message box; `window screenshot`; the repository inside a session folder; unknown usage is null; the usage total; `app doctor` permission details.
+
+New tests (`TestCompat`): healthy data has no failure; a renamed record field fails and names the affected commands (`--strict` exits 1); an unknown process state warns and an unreadable transcript fails; a missing marker in the app's code fails; the baseline notices an update and is not saved when a check fails; the message-box check.
+
+New tests (`TestCompatFix`): a renamed transcript-id field breaks `chat read`, `--fix` maps it back and `chat read` works again while the app's files stay byte-identical; a renamed folder field is mapped, and two equal candidates are not guessed; a record without `sessionId` is listed by its file name; a renamed message box is learned; a moved shortcut is set and reset by hand.
+
+Run live on macOS, read-only (2026-12-10, app 18.57950.1): `window screenshot` wrote a 1365x753 window picture; `window dialogs` read 771 elements and found no dialog; `window find Prompt` found the message box; `chat composer --no-focus` read the empty message box without a key press; `sessions status --dialogs`; `app doctor`; `app compat` (result pass, 23 checks passed; the window check was unknown where the command had no input permission).
+
+The seventh review (`REVIEW-1.6.0.md`, app 18.57950.2) then ran the link, the message-box commands, the paste checks and the dialog reader live; see its results table.
+
+New tests after that review (`TestReview160`): a readable mismatch never reaches Enter; a dialog stops `sessions new --prompt` before anything is typed, even for a folder trusted on record; `--append` is verified against the combined message; the dialog scan finds the permission card and ignores chat text and whole pages; window dialogs are labelled window-level; `--fix` does not take an unrelated existing folder for the session folder; an all-unknown total is null.
+
+Not verified live: the fixes made after the seventh review, `sessions new --prompt` returning a session id (the trust dialog came first), `--file`, and a model-safeguard dialog.

@@ -73,7 +73,7 @@ Status: **A** automated over a stable route and verified on macOS against the re
 | S13 | Folder grouping, sections | `sessions projects`, `sessions sections` | FILE | A |
 | S14 | Close session | `sessions close` | KEY | U |
 | N1 | New session | `sessions new` | KEY | U |
-| N2 | Choose folder | `sessions new --folder` | - | N |
+| N2 | Choose folder, project or saved environment | `sessions new --folder / --project / --preset`, `sessions workspaces` | LINK | U |
 | N3 | Model | `sessions new --model-item`, `chat model` | KEY | U |
 | N4 | Permission mode | `chat permission-mode` (opens menu; choice is yours) | KEY | U / H |
 | N5 | Worktree, branch | `sessions new --worktree/--branch` | - | N |

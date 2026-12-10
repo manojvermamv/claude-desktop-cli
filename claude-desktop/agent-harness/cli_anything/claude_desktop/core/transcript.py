@@ -231,22 +231,44 @@ class Conversation:
         return {"waiting": waiting, "history": ops}
 
     def usage(self) -> dict:
-        cost = (self.of_type("cost-state") or [{}])[-1]
-        tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
+        """Cost and tokens. Values the files do not hold are null, never 0: null means unknown, not free."""
+        states = self.of_type("cost-state")
+        cost = (states or [{}])[-1]
         last_ctx = 0
+        per_message: dict[str, dict] = {}
         for r in self.records:
             if r.get("type") == "assistant" and not r.get("isSidechain"):
-                u = (r.get("message") or {}).get("usage") or {}
+                msg = r.get("message") or {}
+                u = msg.get("usage") or {}
                 if u:
                     last_ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+                    per_message[msg.get("id") or r.get("uuid") or str(len(per_message))] = u  # one API message, several records
+        tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
         for usage in (cost.get("modelUsage") or {}).values():
             tokens["input"] += usage.get("inputTokens") or 0
             tokens["output"] += usage.get("outputTokens") or 0
             tokens["cache_read"] += usage.get("cacheReadInputTokens") or 0
             tokens["cache_creation"] += usage.get("cacheCreationInputTokens") or 0
-        return {"cost_usd": cost.get("totalCostUSD"), "tokens": tokens, "context_tokens": last_ctx,
+        cost_usd, source, note = cost.get("totalCostUSD"), "cost-state", ""
+        recorded = bool(states) and (any(tokens.values()) or bool(cost_usd))
+        if not recorded:
+            cost_usd = None
+            if per_message:
+                tokens = {"input": sum(u.get("input_tokens") or 0 for u in per_message.values()),
+                          "output": sum(u.get("output_tokens") or 0 for u in per_message.values()),
+                          "cache_read": sum(u.get("cache_read_input_tokens") or 0 for u in per_message.values()),
+                          "cache_creation": sum(u.get("cache_creation_input_tokens") or 0 for u in per_message.values())}
+                source = "messages"
+                note = ("The session has no cost record, so the cost is unknown (null, not zero). "
+                        "Tokens are summed from the replies' own usage figures.")
+            else:
+                tokens, source = None, None
+                note = "The session has no usage record: cost and tokens are unknown (null, not zero)."
+        return {"cost_usd": cost_usd, "cost_known": cost_usd is not None, "tokens": tokens, "usage_source": source,
+                "context_tokens": last_ctx or None if not recorded else last_ctx,
                 "lines_added": cost.get("totalLinesAdded"), "lines_removed": cost.get("totalLinesRemoved"),
-                "api_duration_ms": cost.get("totalAPIDuration"), "models": sorted((cost.get("modelUsage") or {}).keys())}
+                "api_duration_ms": cost.get("totalAPIDuration"), "models": sorted((cost.get("modelUsage") or {}).keys()),
+                "note": note}
 
     def todos(self) -> dict:
         """Latest task list (the list the app pins under a message)."""

@@ -66,6 +66,31 @@ def default_base(cwd: str | Path, preferred: str | None = None) -> str | None:
     return None
 
 
+def is_repo(cwd: str | Path) -> bool:
+    return git(cwd, "rev-parse", "--is-inside-work-tree", check=False).strip() == "true"
+
+
+def repos_under(cwd: str | Path, known: list[str] | None = None) -> list[str]:
+    """Git repositories inside a folder that is not one itself: the app's known roots plus direct subfolders."""
+    base = Path(cwd).resolve()
+    found: list[str] = []
+    for root in known or []:
+        try:
+            r = Path(root).resolve()
+        except OSError:
+            continue
+        if r.is_dir() and base in r.parents and str(r) not in found:
+            found.append(str(r))
+    try:
+        subs = sorted(d for d in base.iterdir() if d.is_dir() and (d / ".git").exists())
+    except OSError:
+        subs = []
+    for d in subs:
+        if str(d) not in found:
+            found.append(str(d))
+    return found
+
+
 def ensure_repo(cwd: str | Path) -> None:
     """Fail with not_a_git_repo early: outside a repository 'git diff' prints usage text instead."""
     if git(cwd, "rev-parse", "--is-inside-work-tree", check=False).strip() != "true":

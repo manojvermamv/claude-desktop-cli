@@ -213,11 +213,26 @@ def summarize(rec: dict, procs: dict[str, dict], pins: list[str]) -> dict:
     }
 
 
-def load_records() -> list[dict]:
+def load_records(raw: bool = False) -> list[dict]:
+    """Every session record. Fields the app renamed are mapped back to the names the CLI uses
+    (see core/overrides.py); raw=True returns the records exactly as stored."""
+    from cli_anything.claude_desktop.core import overrides
+    aliases = {} if raw else overrides.load()["record_fields"]
     out = []
     for f in _record_files():
         rec = read_json(f)
-        if isinstance(rec, dict) and rec.get("sessionId"):
+        if not isinstance(rec, dict):
+            continue
+        if not raw:
+            for field, names in aliases.items():
+                if rec.get(field) in (None, ""):
+                    for name in names:
+                        if rec.get(name) not in (None, ""):
+                            rec[field] = rec[name]
+                            break
+            if not rec.get("sessionId") and f.stem.startswith(SESSION_PREFIX):
+                rec["sessionId"] = f.stem  # the file is named after the session
+        if raw or rec.get("sessionId"):
             rec["_file"] = str(f)
             out.append(rec)
     return out
@@ -320,6 +335,44 @@ def session_detail(rec: dict) -> dict:
         "record_file": rec.get("_file"),
     })
     return row
+
+
+def _trust_records() -> dict | None:
+    """folder -> trusted flag from Claude Code's own project list (~/.claude.json).
+
+    That file can also hold account details or an API key. It has to be parsed as a whole, but only
+    projects.<folder>.hasTrustDialogAccepted is taken from it: nothing else is kept, returned or logged.
+    Claude Desktop keeps a separate trust decision, so True here does not rule out its own dialog.
+    """
+    backend = get_backend()
+    import os
+    from cli_anything.claude_desktop.plat.base import ENV_CLAUDE_HOME
+    path = (backend.claude_home() if os.environ.get(ENV_CLAUDE_HOME) else backend.home()) / ".claude.json"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            projects = (json.load(fh) or {}).get("projects") or {}
+    except (OSError, json.JSONDecodeError):
+        return None
+    return {str(k): bool((v or {}).get("hasTrustDialogAccepted")) for k, v in projects.items() if isinstance(v, dict)}
+
+
+def trusted_folders() -> list[str]:
+    return sorted(k for k, v in (_trust_records() or {}).items() if v)
+
+
+def workspace_trusted(cwd: str) -> bool | None:
+    """True when the folder (or a folder above it) was trusted before, False when not, None when unknown.
+
+    False means the app will ask "Trust this workspace?" when a session starts there.
+    """
+    records = _trust_records()
+    if records is None or not cwd:
+        return None
+    folder = Path(cwd)
+    for candidate in [folder, *folder.parents]:
+        if records.get(str(candidate)):
+            return True
+    return False
 
 
 def waiting_markers() -> list[str]:

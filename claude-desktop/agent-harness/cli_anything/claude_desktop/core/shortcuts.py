@@ -22,6 +22,8 @@ SHORTCUTS: dict[str, tuple[str, str, str]] = {
     "focus-prompt": ("cmd+shift+h", "Focus the message box", "chat"),
     "send": ("enter", "Send prompt / add diff comment", "chat"),
     "queue": ("cmd+enter", "Queue the typed message while Claude is working", "chat"),
+    "select-all": ("cmd+a", "Select all text in the focused field", "chat"),
+    "delete-selection": ("backspace", "Delete the selection in the focused field", "chat"),
     "accept-suggestion": ("tab", "Accept suggested prompt (empty prompt box)", "chat"),
     "toggle-diff": ("cmd+shift+d", "Toggle diff (Changes) pane", "changes"),
     "submit-comments": ("cmd+enter", "Submit all diff comments", "changes"),
@@ -45,9 +47,12 @@ for _n in range(1, 10):
 def table(os_name: str | None = None) -> list[dict]:
     backend = get_backend()
     rows = []
+    changed = _overrides()
     for name, (mac, desc, area) in SHORTCUTS.items():
-        rows.append({"name": name, "area": area, "description": desc, "macos": mac,
-                     "this_os": backend.translate_combo(mac), "os": backend.name})
+        combo = changed.get(name, mac)
+        rows.append({"name": name, "area": area, "description": desc, "macos": combo,
+                     "this_os": backend.translate_combo(combo), "os": backend.name,
+                     "overridden": name in changed, "default": mac})
     return rows
 
 
@@ -56,4 +61,9 @@ def combo_for(name: str) -> str:
     if name not in SHORTCUTS:
         raise CliError("unknown_shortcut", f"Unknown shortcut '{name}'.",
                        hint="Run 'shortcuts list' for the names.")
-    return SHORTCUTS[name][0]
+    return _overrides().get(name, SHORTCUTS[name][0])
+
+
+def _overrides() -> dict:
+    from cli_anything.claude_desktop.core import overrides
+    return overrides.load()["shortcuts"]

@@ -45,6 +45,25 @@ Needs Python 3.10+, Claude Desktop's local data, `git` for diffs, `gh` for pull 
    `verified` is true (`command_recorded`).
 10. In `approvals list`, only `pending` entries with `state: awaiting_approval` are waiting on a person.
    `unresolved` entries belong to sessions that are archived, not running or idle.
+11. To start a session in a folder: `sessions new --folder <dir> --prompt "..."` (or `--project <name>`,
+   `--preset <name>`; `sessions workspaces` lists the choices). It returns `session_id`. Without `--prompt`
+   it is a draft (`draft: true`): no session exists until a first message is sent.
+12. When `sessions status` says `needs_input`, read `needs_input_reasons`. `tool_approval` is in
+   `approvals list`. `workspace_trust` and `app_dialog_or_unknown` mean the app shows a dialog: read it with
+   `window dialogs` (macOS) or save `window screenshot -o x.png`, and tell the user. Never answer a trust,
+   permission or model-safeguard dialog yourself.
+13. A send stops with `blocked_by_dialog` when the app shows a dialog (for example "Trust this workspace?",
+   which Claude Desktop can show even when `workspace_trusted` is true): tell the user, let them answer it, then
+   run the command again. A send stops with `composer_not_empty` when the message box holds text and with
+   `paste_not_applied` when the paste did not arrive. Read the box with `chat composer --no-focus`, empty it with
+   `chat clear-composer`, then send once. After any error whose `details.typed` is true and `details.sent`
+   is false, clear the box before retrying.
+14. `cost_usd: null` / `cost_known: false` means unknown, not free. `sessions usage --total` adds up all sessions.
+15. After a Claude Desktop update, or when results look wrong, run `app compat`. `result: fail` lists the checks
+   that failed and the commands they affect. Run `app compat --fix` once: it repairs renamed record fields and a
+   renamed message box in the CLI's own overrides file. If a check still fails, do not use the affected commands
+   and tell the user. Shortcuts are not covered: when a UI command has no effect, ask the user for the new key and
+   run `shortcuts set <name> <combo>`.
 
 ## Common workflows
 
@@ -79,7 +98,8 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 
 | Command | Route | What it does |
 |---|---|---|
-| `app doctor` | FILE | Check what works on this machine: data, clipboard, git, gh, UI automation. |
+| `app compat` | FILE | Check after an app update that everything the CLI relies on is still there; `--fix` repairs what it can (`--save-baseline`, `--strict`, `--problems`, `--reset-fixes`). |
+| `app doctor` | FILE | Check what works on this machine, and which program needs the input and screenshot grants (`--request-permission`, `--open-settings`). |
 | `app focus` | FILE | Bring the Claude Desktop window to the front. |
 | `app info` | FILE | Install state, version, OS support and data paths. |
 | `app launch` | FILE | Start Claude Desktop (or bring it forward). |
@@ -98,7 +118,7 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 | `browser network` | FILE | Network requests the session read from the Browser pane. |
 | `browser pane` | UI | Toggle the Browser pane. |
 | `browser reload` | N/A | Reload the page. |
-| `browser screenshot` | N/A | Capture a screenshot. |
+| `browser screenshot` | N/A | Capture a screenshot of the page in the Browser pane (for the app window: `window screenshot`). |
 | `browser screenshots` | FILE | Screenshots the Browser pane saved for this session. |
 | `browser select-element` | UI | Start element selection in the Browser pane. |
 | `changes accept` | HUMAN | Accept a proposed edit. |
@@ -108,7 +128,9 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 | `changes files` | FILE | Changed files with added / removed line counts. |
 | `changes pane` | UI | Toggle the Changes (diff) pane. |
 | `chat accept-suggestion` | UI | Accept the suggested prompt in an empty prompt box. |
-| `chat attach` | N/A | Attach a file or image. |
+| `chat attach` | N/A | Attach a file or image to an existing session (new session: `sessions new --file`). |
+| `chat clear-composer` | UI | Empty the message box (unsent text only). |
+| `chat composer` | UI | Read the unsent text in the message box; `--no-focus` presses no key. |
 | `chat checkpoints` | FILE | File checkpoints that Rewind can restore. |
 | `chat code-blocks` | FILE | List code blocks in the conversation. |
 | `chat compact` | UI | Compact the session (sends /compact). |
@@ -177,7 +199,7 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 | `sessions list` | FILE | Browse, search, filter, sort and group sessions. |
 | `sessions mark-unread` | N/A | Mark a session unread. |
 | `sessions move` | N/A | Move a session to a sidebar section. |
-| `sessions new` | UI | Open the new-session screen, optionally pick an environment and send a first prompt. |
+| `sessions new` | LINK + UI | Open the new-session screen in a folder (`--folder`), project (`--project`) or saved environment (`--preset`); optionally attach files and send the first prompt. |
 | `sessions next` | UI | Go to the next session. |
 | `sessions pin` | N/A | Pin a session. |
 | `sessions presets` | FILE | Saved environments offered on the new-session screen. |
@@ -189,17 +211,20 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 | `sessions search` | FILE | Search the text of every session's conversation. |
 | `sessions sections` | FILE | Sidebar sections with their sort and visibility (read from app preferences). |
 | `sessions show` | FILE | Full details of one session. |
-| `sessions status` | FILE | Status of one session: working, needs_input, failed, idle or archived. |
+| `sessions status` | FILE | Status of one session; for needs_input the reasons and since when (`--dialogs` adds what the window shows). |
 | `sessions switch` | LINK | Open a session in the app window. |
 | `sessions unarchive` | N/A | Unarchive a session. |
 | `sessions undo` | FILE | Go back to the previously selected default session (CLI state only). |
 | `sessions unpin` | N/A | Unpin a session. |
-| `sessions usage` | FILE | Cost, tokens and context size of a session. |
+| `sessions usage` | FILE | Cost, tokens and context size of a session; `--total` adds up all sessions. Unknown is null, not 0. |
+| `sessions workspaces` | FILE | Folders a session can start in: projects, saved environments, trusted folders. |
 | `sessions use` | FILE | Remember a session as the default for later commands (CLI state only). |
 | `shortcuts list` | FILE | Code-mode keyboard shortcuts for this OS. |
 | `shortcuts menu` | N/A | Click a menu-bar item. |
 | `shortcuts palette` | N/A | Open the command palette. |
 | `shortcuts press` | UI | Send a named shortcut to the app. |
+| `shortcuts reset` | FILE | Go back to the default key for one shortcut, or all. |
+| `shortcuts set` | FILE | Use another key for a named shortcut after an app update moved it. |
 | `shortcuts show` | UI | Open the app's own keyboard-shortcuts panel. |
 | `side-chat ask` | UI | Open a side chat and ask a question. The answer is not added to the main thread. |
 | `side-chat close` | UI | Close the focused side chat pane. |
@@ -224,6 +249,9 @@ OS = opens another program; UI = UI automation; N/A = not automatable; HUMAN = h
 | `window side-panel` | N/A | Show or hide the side panel. |
 | `window simulator` | N/A | Open the iOS Simulator pane. |
 | `window split` | N/A | Open a session in split view. |
+| `window dialogs` | OS | Dialogs and prompts on screen: text, buttons, choices (macOS, read-only). |
+| `window find` | OS | Find text visible in the app window (macOS, read-only). |
+| `window screenshot` | OS | Save a PNG of the app window. |
 | `window state` | FILE | Window bounds, maximized / full-screen flags and pane layout (from app state files). |
 
 ## Platform notes

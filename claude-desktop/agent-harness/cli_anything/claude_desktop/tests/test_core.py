@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from cli_anything.claude_desktop.claude_desktop_cli import cli
 from cli_anything.claude_desktop.core import export as export_mod
-from cli_anything.claude_desktop.core import gitops, project, shortcuts, store, transcript, ui
+from cli_anything.claude_desktop.core import dialogs, gitops, project, shortcuts, store, transcript, ui
 from cli_anything.claude_desktop.core.errors import CliError
 from cli_anything.claude_desktop.core.session import Session, _locked_save_json
 from cli_anything.claude_desktop.plat import get_backend, make_backend
@@ -440,6 +440,8 @@ class FakeBackend:
         self.base, self.calls = base, []
         self.name, self.display_name, self.ui_permission_note = base.name, base.display_name, ""
     def translate_combo(self, c): return self.base.translate_combo(c)
+    def __getattr__(self, name): return getattr(self.base, name)  # everything not faked comes from the real backend
+    def failsafe_tripped(self): return False
     def require_app(self): self.calls.append(("require_app",))
     granted, front, role, page_url = True, True, "AXTextArea", "https://claude.ai/epitaxy"
     def focused_role(self): return self.role
@@ -590,10 +592,11 @@ class TestCLI:
     def test_ui_command_dry_run(self, fake_env):
         code, out = run_json("--dry-run", "chat", "send", "-s", S1, "hello world")
         assert code == 0 and out["data"]["executed"] is False
-        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "keys", "wait", "check_text_focus", "paste", "wait", "check_text_focus", "keys"]
+        assert [s["do"] for s in out["data"]["steps"]] == ["open_link", "wait", "check_no_dialog", "keys", "wait", "check_text_focus", "check_composer_empty", "paste", "wait",
+                                                         "check_paste", "check_text_focus", "keys"]
         code, out = run_json("--dry-run", "sessions", "new", "--prompt", "hi", "--environment", "2")
         assert code == 0 and {"do": "paste", "text": "hi"} in out["data"]["steps"]
-        assert run_json("sessions", "new", "--folder", "/x")[0] == 3
+        assert run_json("sessions", "new", "--worktree")[0] == 3
         assert run_json("--dry-run", "side-chat", "ask", "-s", S1, "why?")[1]["data"]["steps"][-1]["do"] == "keys"
 
     def test_approvals_list_and_show(self, fake_env):
@@ -1096,8 +1099,510 @@ class TestReview140:
 class TestReview150:
     def test_reported_pre_paste_role_is_the_first_sample(self, fake_env, monkeypatch):
         fb = _fake_backend(monkeypatch)
-        roles = iter(["AXTextArea", "AXTextField", "AXComboBox"])
+        # samples 2 and 3 are the empty-box and paste checks, which do not report a role
+        roles = iter(["AXTextArea", "-", "-", "AXTextField", "AXComboBox"])
         fb.focused_context = lambda: {"role": next(roles), "page_url": None, "page_urls": []}
         out = ui.perform("chat slash", ui.open_session_steps(S1) + cli_mod._send_steps("/context", repeat_send=True))
         assert out["checks"]["focused_role_before_paste"] == "AXTextArea"
         assert out["checks"]["focused_roles"] == ["AXTextArea", "AXTextField", "AXComboBox"]
+
+
+# ------------------------------------------- fixes from the field report on v1.5.1
+def _tree(*rows):
+    """Flat accessibility nodes from (depth, role, subrole, label[, value]) rows, in screen order."""
+    nodes, last = [], {}
+    for i, row in enumerate(rows):
+        depth, role, subrole, label = row[:4]
+        value = row[4] if len(row) > 4 else None
+        nodes.append({"i": i, "parent": last.get(depth - 1, -1), "depth": depth, "role": role, "subrole": subrole,
+                      "title": label if role != "AXStaticText" else "", "description": "",
+                      "value": label if role == "AXStaticText" else value})
+        last[depth] = i
+    return nodes
+
+
+class TestReport151:
+    # 1 + "choose an existing workspace / project / environment"
+    def test_new_session_in_a_folder_uses_the_apps_link(self, fake_env):
+        code, out = run_json("--dry-run", "sessions", "new", "--folder", str(fake_env["proj_a"]))
+        assert code == 0 and out["data"]["route"] == "link" and out["data"]["folders"] == [str(fake_env["proj_a"].resolve())]
+        url = out["data"]["steps"][0]["url"]
+        assert url.startswith("claude://code/new?folder=") and "%2F" in url and " " not in url
+        assert all(s["do"] not in ("keys", "paste") for s in out["data"]["steps"])  # no key is needed to pick the folder
+
+    def test_new_session_by_project_and_preset(self, fake_env):
+        a = str(fake_env["proj_a"].resolve())
+        assert run_json("--dry-run", "sessions", "new", "--project", "alpha")[1]["data"]["folders"] == [a]
+        out = run_json("--dry-run", "sessions", "new", "--preset", "alpha")[1]["data"]
+        assert out["folders"] == [a] and out["chosen_by"] == "preset" and out["preset"]["model"] == "claude-test-1"
+        assert run_json("sessions", "new", "--project", "nope")[1]["error"]["code"] == "project_not_found"
+        assert run_json("sessions", "new", "--preset", "nope")[1]["error"]["code"] == "preset_not_found"
+        assert run_json("sessions", "new", "--folder", str(fake_env["proj_a"] / "missing"))[1]["error"]["code"] == "folder_missing"
+
+    def test_new_session_prompt_file_and_prefill(self, fake_env):
+        f = fake_env["proj_a"] / "a.py"
+        out = run_json("--dry-run", "sessions", "new", "--folder", str(fake_env["proj_a"]), "--file", str(f), "--prompt", "hi there")[1]["data"]
+        assert "file=" in out["steps"][0]["url"] and "q=" not in out["steps"][0]["url"]
+        assert {"do": "paste", "text": "hi there"} in out["steps"] and out["steps"][-1] == {"do": "keys", "combo": "enter"}
+        pre = run_json("--dry-run", "sessions", "new", "--prompt", "hi there", "--prefill")[1]["data"]
+        assert pre["steps"][0]["url"] == "claude://code/new?q=hi%20there" and len(pre["steps"]) == 2
+        assert run_json("sessions", "new", "--prefill")[0] == 2
+
+    def test_new_session_reports_draft_trust_and_the_created_session(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        monkeypatch.setattr(cli_mod, "get_backend", lambda: fb, raising=False)
+        (fake_env["home"] / ".claude.json").write_text(json.dumps({"primaryApiKey": "SECRET", "projects": {
+            str(fake_env["proj_a"].resolve()): {"hasTrustDialogAccepted": True}}}), encoding="utf-8")
+        code, out = run_json("sessions", "new", "--folder", str(fake_env["proj_b"]))
+        d = out["data"]
+        assert code == 0 and d["draft"] is True and d["session_created"] is False
+        assert d["workspace_trusted"] == {str(fake_env["proj_b"].resolve()): False} and "Trust this workspace" in d["note"]
+        assert "SECRET" not in json.dumps(out)
+        new_id = "local_99999999-0000-4000-8000-000000000009"
+        orig = fb.send_keys
+        def keys(combo):
+            orig(combo)
+            if combo == "enter":
+                (fake_env["sdir"] / f"{new_id}.json").write_text(json.dumps(
+                    {"sessionId": new_id, "cliSessionId": "c9", "cwd": str(fake_env["proj_a"].resolve()), "title": "new"}), encoding="utf-8")
+        fb.send_keys = keys
+        d = run_json("sessions", "new", "--folder", str(fake_env["proj_a"]), "--prompt", "go", "--wait-session", "3")[1]["data"]
+        assert d["session_created"] is True and d["session_id"] == new_id and d["verified"] is True
+        assert d["workspace_trusted"] == {str(fake_env["proj_a"].resolve()): True}
+
+    def test_workspaces_lists_projects_presets_and_trusted_folders(self, fake_env):
+        extra = fake_env["proj_a"].parent / "gamma"
+        extra.mkdir()
+        (fake_env["home"] / ".claude.json").write_text(json.dumps({"projects": {
+            str(extra): {"hasTrustDialogAccepted": True}, str(fake_env["proj_b"]): {"hasTrustDialogAccepted": False}}}), encoding="utf-8")
+        rows = {r["name"]: r for r in run_json("sessions", "workspaces")[1]["data"]["workspaces"]}
+        assert rows["alpha"]["kinds"] == ["project", "preset"] and rows["alpha"]["preset"] == "alpha"
+        assert rows["gamma"]["kinds"] == ["trusted"] and rows["gamma"]["trusted"] is True
+        assert rows["beta"]["trusted"] is False and rows["beta"]["start_with"].startswith("sessions new --folder ")
+        assert [r["name"] for r in run_json("sessions", "workspaces", "-q", "gam")[1]["data"]["workspaces"]] == ["gamma"]
+
+    # 2, 3, 9
+    def test_needs_input_gives_reasons_and_a_start_time(self, fake_env):
+        d = run_json("sessions", "status", "-s", S2)[1]["data"]
+        kinds = [r["reason"] for r in d["needs_input_reasons"]]
+        assert d["status"] == "needs_input" and "tool_approval" in kinds and "reply_asks_something" in kinds
+        assert d["needs_input_since"] and d["waiting_seconds"] >= 60
+        assert run_json("sessions", "status", "-s", S1)[1]["data"]["needs_input_reasons"] == []
+
+    def test_untrusted_folder_and_unknown_dialog_are_named(self, fake_env):
+        rec = json.loads((fake_env["sdir"] / f"{S1}.json").read_text())
+        rec["interruptedAwaitingPerson"] = False
+        (fake_env["sdir"] / f"{S1}.json").write_text(json.dumps(rec), encoding="utf-8")
+        (fake_env["home"] / "sessions" / "7.json").write_text(json.dumps(
+            {"pid": 7, "sessionId": C1, "hostSessionId": S1, "status": "waiting", "statusUpdatedAt": 1767348000000}), encoding="utf-8")
+        d = run_json("sessions", "status", "-s", S1)[1]["data"]
+        assert d["status"] == "needs_input" and d["pending_tool_calls"] == []
+        assert [r["reason"] for r in d["needs_input_reasons"]] == ["app_dialog_or_unknown"]  # trust file absent: unknown
+        assert "window dialogs" in d["needs_input_reasons"][0]["detail"] and d["needs_input_since"].startswith("2026-01-02")
+        (fake_env["home"] / ".claude.json").write_text(json.dumps({"projects": {}}), encoding="utf-8")
+        d = run_json("sessions", "status", "-s", S1)[1]["data"]
+        assert [r["reason"] for r in d["needs_input_reasons"]] == ["workspace_trust"]
+
+    def test_dialogs_are_read_from_the_window_tree(self):
+        nodes = _tree((0, "AXApplication", "", "Claude"), (1, "AXWindow", "AXStandardWindow", "Claude"),
+                      (2, "AXGroup", "AXApplicationDialog", "Switch model"),
+                      (3, "AXStaticText", "", "Opus 5.5's safeguards flagged this session"),
+                      (3, "AXRadioButton", "", "Switch to Opus 4.8", 1), (3, "AXRadioButton", "", "Stay", 0),
+                      (3, "AXButton", "", "Submit"),
+                      (2, "AXGroup", "", ""), (3, "AXStaticText", "", "Trust this workspace?"),
+                      (3, "AXStaticText", "", "Claude Code may read, write or execute files in this folder."),
+                      (3, "AXButton", "", "Trust"), (3, "AXButton", "", "Cancel"),
+                      (2, "AXTextArea", "", "message box"))
+        found = dialogs.find_dialogs(nodes)
+        assert [d["kind"] for d in found] == ["model_safeguard", "workspace_trust"]
+        assert found[0]["buttons"] == ["Submit"] and found[0]["choices"][0] == {"label": "Switch to Opus 4.8", "selected": True, "type": "RadioButton"}
+        assert found[1]["buttons"] == ["Trust", "Cancel"] and "a person" in found[1]["who_answers"].lower()
+        assert dialogs.find_dialogs(_tree((0, "AXApplication", "", "Claude"), (1, "AXButton", "", "Send"))) == []
+        assert dialogs.find_text(nodes, "trust")[0]["text"] == "Trust this workspace?"
+
+    def test_window_dialogs_command(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        monkeypatch.setattr(cli_mod, "get_backend", lambda: fb)
+        fb.window_nodes = lambda: None
+        d = run_json("window", "dialogs")[1]["data"]
+        assert d["readable"] is False and d["count"] is None and "screenshot" in d["hint"]
+        fb.window_nodes = lambda: _tree((0, "AXApplication", "", "Claude"), (1, "AXSheet", "", "Open"), (2, "AXButton", "", "Cancel"))
+        d = run_json("window", "dialogs")[1]["data"]
+        assert d["readable"] is True and d["count"] == 1 and d["dialogs"][0]["buttons"] == ["Cancel"]
+        assert run_json("sessions", "status", "-s", S1, "--dialogs")[1]["data"]["app_dialogs"]["count"] == 1
+        assert run_json("window", "find", "cancel")[1]["data"]["count"] == 1
+
+    # 4
+    def test_fork_prefix_does_not_hide_a_delivered_prompt(self, fake_env):
+        rec = store.find_record(S1)
+        path = store.session_transcripts(rec)[-1]
+        before = len(cli_mod._conv(rec).messages)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n" + json.dumps({"type": "user", "uuid": "fork1", "timestamp": "2026-01-02T00:00:00Z", "message": {
+                "role": "user", "content": "<system-reminder>\n## The user forked this session\nabc\n</system-reminder>\n\nThis is a test."}}) + "\n")
+        assert cli_mod._find_prompt(rec, "This is a test.", before) is not None
+        assert cli_mod._find_prompt(rec, "is a test.", before) is None  # still exact, not a substring
+
+    # 5, 6, 14
+    def test_failsafe_is_checked_before_anything_is_typed(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        fb.failsafe_tripped = lambda: True
+        with pytest.raises(CliError) as e:
+            ui.perform("chat send", cli_mod._send_steps("hello"))
+        assert e.value.code == "ui_failsafe" and e.value.details["typed"] is False and not [c for c in fb.calls if c[0] in ("keys", "paste")]
+
+    def test_abort_after_paste_says_the_text_is_still_there(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        def keys(combo):
+            if combo == "enter":
+                raise CliError("ui_failsafe", "aborted. Nothing more was sent.")
+            fb.calls.append(("keys", combo))
+        fb.send_keys = keys
+        with pytest.raises(CliError) as e:
+            ui.perform("chat send", cli_mod._send_steps("hello"))
+        assert e.value.details["typed"] is True and e.value.details["sent"] is False
+        assert "still there" in e.value.message and "clear-composer" in e.value.hint
+
+    def test_send_stops_on_a_filled_message_box_and_on_a_lost_paste(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        fb.focused_context = lambda: {"role": "AXTextArea", "page_urls": [], "value": "left over"}
+        with pytest.raises(CliError) as e:
+            ui.perform("chat send", cli_mod._send_steps("hello"))
+        assert e.value.code == "composer_not_empty" and e.value.details["composer"] == "left over" and ("paste", "hello") not in fb.calls
+        box = {"v": "left over"}
+        fb.focused_context = lambda: {"role": "AXTextArea", "page_urls": [], "value": box["v"]}
+        fb.paste_text = lambda text: box.update(v=box["v"] + text)
+        ui.perform("chat send", cli_mod._send_steps("hello", append=True))  # asked for on purpose
+        box = {"v": ""}
+        fb.calls.clear()
+        fb.focused_context = lambda: {"role": "AXTextArea", "page_urls": [], "value": box["v"]}
+        fb.paste_text = lambda text: (fb.calls.append(("paste", text)), box.update(v="v"))  # cmd+v arrived as "v"
+        monkeypatch.setattr(ui.time, "sleep", lambda s: None)
+        with pytest.raises(CliError) as e:
+            ui.perform("chat send", cli_mod._send_steps("hello world"))
+        assert e.value.code == "paste_not_applied" and e.value.details["composer"] == "v" and ("keys", "enter") not in fb.calls
+        fb.paste_text = lambda text: box.update(v="hello\nworld ")
+        box["v"] = ""
+        out = ui.perform("chat send", cli_mod._send_steps("hello world"))
+        assert out["checks"]["paste_seen_in_field"] is True
+
+    def test_composer_read_and_clear(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        monkeypatch.setattr(cli_mod, "get_backend", lambda: fb)
+        box = {"v": "vaR"}
+        fb.focused_context = lambda: {"role": "AXTextArea", "page_urls": ["https://claude.ai/x"], "value": box["v"]}
+        d = run_json("chat", "composer", "-s", S1)[1]["data"]
+        assert d["text"] == "vaR" and d["empty"] is False and d["readable"] is True
+        fb.calls.clear()
+        fb.window_nodes = lambda: None
+        d = run_json("chat", "composer", "--no-focus", "-s", S1)[1]["data"]
+        assert d["text"] == "vaR" and d["read_from"] == "focused_field" and fb.calls == []  # nothing pressed, nothing opened
+        fb.window_nodes = lambda: [{"i": 0, "parent": -1, "depth": 0, "role": "AXTextArea", "subrole": "", "title": "Prompt",
+                                    "description": "Prompt", "value": "\n"}]
+        d = run_json("chat", "composer", "--no-focus", "-s", S1)[1]["data"]
+        assert d["read_from"] == "window" and d["empty"] is True and d["text"] == "\n" and fb.calls == []
+        orig = fb.send_keys
+        fb.send_keys = lambda combo: (orig(combo), box.update(v="") if combo == "backspace" else None)
+        d = run_json("chat", "clear-composer", "-s", S1)[1]["data"]
+        assert d["cleared"] is True and d["verified"] is True and ("keys", "cmd+a") in fb.calls
+        dry = run_json("--dry-run", "chat", "clear-composer", "-s", S1)[1]["data"]
+        assert [s.get("combo") for s in dry["steps"] if s["do"] == "keys"] == ["cmd+shift+h", "cmd+a", "backspace"]
+
+    # 7
+    def test_window_screenshot(self, fake_env, monkeypatch, tmp_path):
+        fb = _fake_backend(monkeypatch)
+        monkeypatch.setattr(cli_mod, "get_backend", lambda: fb)
+        def shot(path):
+            path.write_bytes(b"\x89PNG....")
+            return {"scope": "window", "window_id": 5, "window_title": "Claude", "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
+                    "tool": "fake", "screen_recording_granted": True}
+        fb.screenshot_window = shot
+        target = tmp_path / "w.png"
+        d = run_json("window", "screenshot", "-o", str(target))[1]["data"]
+        assert d["captured"] is True and d["path"] == str(target.resolve()) and d["size"] == 8 and d["scope"] == "window"
+        assert run_json("window", "screenshot", "-o", str(target))[1]["error"]["code"] == "file_exists"
+        assert run_json("window", "screenshot", "-o", str(tmp_path / "w.jpg"))[0] == 2
+        assert run_json("--dry-run", "window", "screenshot")[1]["data"]["captured"] is False
+
+    # 8
+    def test_changes_find_the_repository_inside_the_session_folder(self, fake_env):
+        import subprocess
+        repo = fake_env["proj_a"] / "inner"
+        repo.mkdir()
+        git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=repo, check=True, capture_output=True)
+        git("init", "-q", "-b", "main"); (repo / "f.txt").write_text("one\n"); git("add", "."); git("commit", "-qm", "one")
+        (repo / "f.txt").write_text("one\ntwo\n")
+        code, out = run_json("changes", "files", "-s", S1, "--scope", "uncommitted")
+        assert code == 0 and out["data"]["repository"] == str(repo.resolve()) and out["data"]["files"][0]["path"] == "f.txt"
+        assert run_json("git", "status", "-s", S1)[1]["data"]["branch"] == "main"
+        other = fake_env["proj_a"] / "second"
+        other.mkdir(); subprocess.run(["git", "init", "-q"], cwd=other, check=True)
+        err = run_json("changes", "files", "-s", S1)[1]["error"]
+        assert err["code"] == "multiple_repos" and "inner" in err["hint"] and "second" in err["hint"]
+        assert run_json("changes", "files", "-s", S1, "--dir", "inner", "--scope", "uncommitted")[0] == 0
+        assert run_json("changes", "files", "-s", S2)[1]["error"]["code"] == "not_a_git_repo"
+
+    # 10
+    def test_missing_usage_is_unknown_not_zero(self, fake_env):
+        rows = [r for r in transcript.read_records(store.session_transcripts(store.find_record(S1))) if r.get("type") != "cost-state"]
+        rows.append({"type": "assistant", "uuid": "u9", "message": {"id": "m9", "role": "assistant", "content": [{"type": "text", "text": "x"}],
+                                                                     "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100}}})
+        u = transcript.Conversation(rows).usage()
+        assert u["cost_usd"] is None and u["cost_known"] is False and u["usage_source"] == "messages"
+        assert u["tokens"]["output"] >= 5 and "unknown" in u["note"]
+        empty = transcript.Conversation([]).usage()
+        assert empty["cost_usd"] is None and empty["tokens"] is None and empty["usage_source"] is None
+        zero = transcript.Conversation([{"type": "cost-state", "totalCostUSD": 0, "modelUsage": {}}]).usage()
+        assert zero["cost_usd"] is None and zero["cost_known"] is False
+
+    def test_usage_total_over_sessions(self, fake_env):
+        d = run_json("sessions", "usage", "--total", "--all")[1]["data"]
+        assert d["sessions"] == 3 and len(d["by_session"]) == 3
+        assert d["sessions_with_unknown_cost"] == sum(1 for r in d["by_session"] if not r["cost_known"])
+        assert d["cost_is_complete"] is (d["sessions_with_unknown_cost"] == 0)
+        assert run_json("sessions", "usage", "--total", "--project", "beta")[1]["data"]["sessions"] == 1
+
+    # 13
+    def test_doctor_names_who_needs_the_grant(self, fake_env, monkeypatch):
+        d = run_json("app", "doctor")[1]["data"]
+        assert "permission_holder" in d and "python" in d["permission_holder"]
+        assert any(c["check"] == "screenshot_permission" for c in d["checks"])
+        d = run_json("--dry-run", "app", "doctor", "--request-permission", "--open-settings", "accessibility")[1]["data"]
+        assert d["permission_request"] == {"requested": False, "dry_run": True} and d["settings_opened"] is None
+
+    def test_macos_permission_holder_and_settings_pane(self, force_os, monkeypatch):
+        b = force_os("macos")
+        opened = []
+        monkeypatch.setattr(b, "open_url", lambda url: opened.append(url))
+        assert b.open_permission_settings("screen-recording").endswith("Privacy_ScreenCapture") and len(opened) == 1
+        from cli_anything.claude_desktop.plat import macos
+        monkeypatch.setattr(macos, "run", lambda cmd, **kw: type("P", (), {"returncode": 0, "stdout": "1 /Applications/X.app/Contents/MacOS/helper\n", "stderr": ""})())
+        holder = b.permission_holder()
+        assert holder["likely_holder"].endswith("helper") and holder["process_chain"][0]["program"].endswith("helper")
+
+
+# --------------------------------------------------------- compatibility check
+class TestCompat:
+    def _run(self, *args):
+        return run_json("app", "compat", *args)
+
+    def test_healthy_data_has_no_failures(self, fake_env):
+        code, out = self._run()
+        d = out["data"]
+        by = {c["check"]: c for c in d["checks"]}
+        assert code == 0 and d["compatible"] is True and d["summary"]["fail"] == 0
+        assert by["session_record_fields"]["status"] == "pass" and by["transcript_format"]["status"] == "pass"
+        assert by["saved_environments"]["status"] == "pass" and by["live_process_records"]["status"] == "pass"
+        assert "shortcuts" in d["not_checked"].lower()
+
+    def test_changed_record_format_fails_and_names_the_commands(self, fake_env):
+        for f in fake_env["sdir"].glob("local_*.json"):
+            rec = json.loads(f.read_text())
+            rec["cliSession"] = rec.pop("cliSessionId")  # the app renamed a field
+            f.write_text(json.dumps(rec), encoding="utf-8")
+        d = self._run()[1]["data"]
+        bad = {c["check"]: c for c in d["checks"] if c["status"] == "fail"}
+        assert d["result"] == "fail" and d["compatible"] is False
+        assert "cliSessionId" in bad["session_record_fields"]["detail"] and "transcript" in bad["session_record_fields"]["affects"]
+        code, out = self._run("--strict")
+        assert code == 1 and out["error"]["code"] == "incompatible_app" and out["error"]["details"]["result"] == "fail"
+
+    def test_unknown_process_state_and_unreadable_transcript(self, fake_env):
+        (fake_env["home"] / "sessions" / "4242.json").write_text(json.dumps(
+            {"pid": 4242, "sessionId": "c", "hostSessionId": S2, "status": "hibernating"}), encoding="utf-8")
+        path = store.session_transcripts(store.find_record(S2))[-1]
+        path.write_text("\n".join(json.dumps({"kind": "msg", "body": "x"}) for _ in range(3)), encoding="utf-8")
+        by = {c["check"]: c for c in self._run()[1]["data"]["checks"]}
+        assert by["live_process_records"]["status"] == "warn" and "hibernating" in by["live_process_records"]["detail"]
+        assert by["transcript_format"]["status"] == "fail"
+
+    def test_bundle_markers(self, fake_env, monkeypatch, tmp_path):
+        from cli_anything.claude_desktop.core import compat
+        asar = tmp_path / "app.asar"
+        asar.write_bytes(b" ".join(m.encode() for m, _ in compat.BUNDLE_MARKERS if m != "code/new"))
+        monkeypatch.setattr(compat, "bundle_file", lambda: asar)
+        by = {c["check"]: c for c in compat.check_bundle()}
+        assert by["bundle:code/new"]["status"] == "fail" and "sessions new" in by["bundle:code/new"]["affects"]
+        assert by["bundle:/epitaxy"]["status"] == "pass"
+        monkeypatch.setattr(compat, "bundle_file", lambda: None)
+        assert compat.check_bundle()[0]["status"] == "unknown"
+
+    def test_baseline_notices_an_update(self, fake_env, monkeypatch):
+        from cli_anything.claude_desktop.core import compat
+        b = get_backend()
+        monkeypatch.setattr(type(b), "is_app_installed", lambda self: True)
+        monkeypatch.setattr(type(b), "app_version", lambda self: compat.VERIFIED_APP_VERSION)
+        monkeypatch.setattr(compat, "check_bundle", lambda: [])
+        d = self._run("--save-baseline")[1]["data"]
+        assert d["baseline_saved"] is True and compat.load_baseline()["app_version"] == compat.VERIFIED_APP_VERSION
+        by = {c["check"]: c for c in self._run()[1]["data"]["checks"]}
+        assert by["app_version"]["status"] == "pass" and by["app_updated_since_baseline"]["status"] == "pass"
+        monkeypatch.setattr(type(b), "app_version", lambda self: "19.0.0")
+        d = self._run()[1]["data"]
+        by = {c["check"]: c for c in d["checks"]}
+        assert by["app_version"]["status"] == "warn" and by["app_updated_since_baseline"]["status"] == "warn"
+        assert d["result"] == "warn" and d["compatible"] is True
+        assert all(c["status"] != "pass" for c in self._run("--problems")[1]["data"]["checks"])
+
+    def test_baseline_is_not_saved_when_a_check_fails(self, fake_env):
+        from cli_anything.claude_desktop.core import compat
+        for f in fake_env["sdir"].glob("local_*.json"):
+            rec = json.loads(f.read_text()); rec.pop("cwd"); f.write_text(json.dumps(rec), encoding="utf-8")
+        d = self._run("--save-baseline")[1]["data"]
+        assert d["baseline_saved"] is False and compat.load_baseline() == {}
+
+    def test_message_box_check(self, fake_env, monkeypatch):
+        from cli_anything.claude_desktop.core import compat
+        b = make_backend("macos")
+        monkeypatch.setattr(compat, "get_backend", lambda: b)
+        box = {"i": 0, "parent": -1, "depth": 0, "role": "AXTextArea", "subrole": "", "title": "Prompt", "description": "", "value": ""}
+        monkeypatch.setattr(type(b), "window_nodes", lambda self, *a, **k: [box])
+        assert [c["status"] for c in compat.check_window()] == ["pass", "pass"]
+        monkeypatch.setattr(type(b), "window_nodes", lambda self, *a, **k: [dict(box, title="Message")])
+        assert compat.check_window()[1]["status"] == "warn"
+        monkeypatch.setattr(type(b), "window_nodes", lambda self, *a, **k: None)
+        assert compat.check_window()[0]["status"] == "unknown"
+
+
+class TestCompatFix:
+    def _rename(self, fake_env, old, new):
+        for f in fake_env["sdir"].glob("local_*.json"):
+            rec = json.loads(f.read_text())
+            rec[new] = rec.pop(old)
+            f.write_text(json.dumps(rec), encoding="utf-8")
+
+    def test_fix_maps_a_renamed_transcript_id_back(self, fake_env):
+        self._rename(fake_env, "cliSessionId", "agentSessionId")
+        assert run_json("chat", "read", "-s", S1)[1]["data"]["total"] == 0  # broken: no transcript found
+        code, out = run_json("app", "compat", "--fix")
+        fix = out["data"]["fix"]
+        assert code == 0 and fix["applied"][0]["field"] == "cliSessionId" and fix["applied"][0]["now_read_from"] == "agentSessionId"
+        assert fix["summary_before"]["fail"] >= 1 and fix["summary_after"]["fail"] == 0
+        assert out["data"]["result"] == "warn" and any(c["check"] == "overrides_in_use" for c in out["data"]["checks"])
+        assert run_json("chat", "read", "-s", S1)[1]["data"]["total"] == 9  # works again, no code change
+        before = {f: f.read_text() for f in fake_env["sdir"].glob("local_*.json")}
+        run_json("app", "compat", "--fix")
+        assert before == {f: f.read_text() for f in fake_env["sdir"].glob("local_*.json")}  # the app's data is never written
+        assert run_json("app", "compat", "--reset-fixes")[1]["data"]["result"] == "fail"
+
+    def test_fix_maps_a_renamed_folder_and_never_guesses(self, fake_env):
+        self._rename(fake_env, "cwd", "workspaceDir")
+        fix = run_json("app", "compat", "--fix")[1]["data"]["fix"]
+        assert fix["applied"][0]["now_read_from"] == "workspaceDir"
+        assert run_json("files", "tree", "-s", S1)[0] == 0
+        run_json("app", "compat", "--reset-fixes")
+        for f in fake_env["sdir"].glob("local_*.json"):
+            rec = json.loads(f.read_text())
+            rec["otherPlace"] = rec["workspaceDir"]  # two fields fit equally well
+            rec["thirdPlace"] = rec.pop("workspaceDir")
+            f.write_text(json.dumps(rec), encoding="utf-8")
+        fix = run_json("app", "compat", "--fix")[1]["data"]["fix"]
+        assert fix["applied"] == [] and any("no single field" in m["problem"] for m in fix["needs_a_person"])
+
+    def test_session_id_falls_back_to_the_file_name(self, fake_env):
+        self._rename(fake_env, "sessionId", "id")
+        assert run_json("sessions", "list")[1]["data"]["count"] == 2
+
+    def test_fix_learns_a_renamed_message_box(self, fake_env, monkeypatch):
+        from cli_anything.claude_desktop.core import compat
+        b = make_backend("macos")
+        monkeypatch.setattr(compat, "get_backend", lambda: b)
+        node = lambda title: {"i": 0, "parent": -1, "depth": 0, "role": "AXTextArea", "subrole": "", "title": title, "description": "", "value": "hi"}
+        nodes = [node("Message Claude"), node("Find in page")]
+        monkeypatch.setattr(type(b), "window_nodes", lambda self, *a, **k: nodes)
+        assert dialogs.message_boxes(nodes) == []
+        fix = compat.fix()
+        assert fix["applied"][0] == {"fix": "message_box_name", "now_named": "Message Claude",
+                                     "detail": "The message box is now found by the name 'Message Claude'."}
+        assert dialogs.message_boxes(nodes) == ["hi"] and compat.check_window()[1]["status"] == "pass"
+
+    def test_a_moved_shortcut_is_set_by_hand(self, fake_env):
+        d = run_json("shortcuts", "set", "toggle-diff", "Cmd+Shift+G")[1]["data"]
+        assert d["combo"] == "cmd+shift+g" and d["default"] == "cmd+shift+d"
+        steps = run_json("--dry-run", "changes", "pane", "-s", S1)[1]["data"]["steps"]
+        assert steps[-1]["combo"].endswith("shift+g")
+        row = next(r for r in run_json("shortcuts", "list")[1]["data"]["shortcuts"] if r["name"] == "toggle-diff")
+        assert row["overridden"] is True and row["default"] == "cmd+shift+d"
+        assert run_json("shortcuts", "set", "nope", "cmd+g")[1]["error"]["code"] == "unknown_shortcut"
+        assert run_json("shortcuts", "reset", "toggle-diff")[1]["data"]["reset"] == ["toggle-diff"]
+        assert run_json("--dry-run", "changes", "pane", "-s", S1)[1]["data"]["steps"][-1]["combo"].endswith("shift+d")
+        assert any("shortcuts set" in m["do"] for m in run_json("app", "compat", "--fix")[1]["data"]["fix"]["needs_a_person"])
+
+
+# ------------------------------------------------ fixes from the v1.6.0 review
+class TestReview160:
+    def test_readable_mismatch_never_reaches_enter(self, fake_env, monkeypatch):  # finding 1
+        fb = _fake_backend(monkeypatch)
+        box = {"v": ""}
+        fb.focused_context = lambda: {"role": "AXTextArea", "page_urls": [], "value": box["v"]}
+        fb.paste_text = lambda text: box.update(v="wrong text")  # same size as the prompt, different words
+        with pytest.raises(CliError) as e:
+            ui.perform("chat send", cli_mod._send_steps("hello world"))
+        assert e.value.code == "paste_not_applied" and ("keys", "enter") not in fb.calls
+
+    def test_a_dialog_stops_the_send_before_anything_is_typed(self, fake_env, monkeypatch):  # finding 2
+        fb = _fake_backend(monkeypatch)
+        fb.window_nodes = lambda: _tree((0, "AXApplication", "", "Claude"), (1, "AXGroup", "AXApplicationDialog", "Trust"),
+                                        (2, "AXStaticText", "", "Trust this workspace?"), (2, "AXButton", "", "Cancel"),
+                                        (2, "AXButton", "", "Trust workspace"))
+        monkeypatch.setattr(cli_mod, "get_backend", lambda: fb)
+        (fake_env["home"] / ".claude.json").write_text(json.dumps({"projects": {
+            str(fake_env["proj_a"].resolve()): {"hasTrustDialogAccepted": True}}}), encoding="utf-8")
+        code, out = run_json("sessions", "new", "--folder", str(fake_env["proj_a"]), "--prompt", "go")
+        err = out["error"]
+        assert code == 1 and err["code"] == "blocked_by_dialog" and err["details"]["typed"] is False
+        assert err["details"]["dialogs"][0]["kind"] == "workspace_trust" and "person" in err["hint"]
+        assert not [c for c in fb.calls if c[0] in ("keys", "paste")]  # the folder was trusted on record, the app still asked
+        fb.window_nodes = lambda: None
+        d = run_json("sessions", "new", "--folder", str(fake_env["proj_a"]))[1]["data"]
+        assert d["workspace_trust_source"] == "claude_code_record" and "can still ask" in d["note"]
+
+    def test_append_is_verified_against_the_combined_message(self, fake_env, monkeypatch):  # finding 3
+        rec = store.find_record(S1)
+        path = store.session_transcripts(rec)[-1]
+        before = len(cli_mod._conv(rec).messages)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n" + json.dumps({"type": "user", "uuid": "ap1", "timestamp": "2026-01-02T00:00:00Z",
+                                        "message": {"role": "user", "content": "draft words and more"}}) + "\n")
+        assert cli_mod._find_prompt(rec, "and more", before) is None            # a normal send stays exact
+        assert cli_mod._find_prompt(rec, "and more", before, appended=True)["text"] == "draft words and more"
+        assert cli_mod._find_prompt(rec, "something else", before, appended=True) is None
+
+    def test_dialog_scan_finds_the_permission_card_and_ignores_chat_text(self):  # finding 4
+        card = _tree((0, "AXApplication", "", "Claude"), (1, "AXGroup", "", ""),
+                     (2, "AXHeading", "", "Permission requested"), (2, "AXStaticText", "", "Bash: echo hi"),
+                     (2, "AXButton", "", "Deny"), (2, "AXButton", "", "Allow once"))
+        found = dialogs.find_dialogs(card)
+        assert [d["kind"] for d in found] == ["permission_request"] and found[0]["buttons"] == ["Deny", "Allow once"]
+        chat = _tree((0, "AXApplication", "", "Claude"), (1, "AXGroup", "", ""),
+                     (2, "AXStaticText", "", "The app showed Trust this workspace? and I clicked cancel."),
+                     (2, "AXButton", "", "Copy message"), (2, "AXButton", "", "Retry"))
+        assert dialogs.find_dialogs(chat) == []
+        big = [(0, "AXApplication", "", "Claude"), (1, "AXGroup", "", ""), (2, "AXStaticText", "", "Trust this workspace?")]
+        big += [(2, "AXStaticText", "", f"line {i}") for i in range(80)] + [(2, "AXButton", "", "Trust workspace")]
+        assert dialogs.find_dialogs(_tree(*big)) == []  # a whole page is not a card
+
+    def test_window_dialogs_are_labelled_as_window_level(self, fake_env, monkeypatch):
+        fb = _fake_backend(monkeypatch)
+        monkeypatch.setattr(cli_mod, "get_backend", lambda: fb)
+        fb.window_nodes = lambda: _tree((0, "AXApplication", "", "Claude"))
+        d = run_json("sessions", "status", "-s", S1, "--dialogs")[1]["data"]["app_dialogs"]
+        assert d["scope"] == "window" and "not tied to one session" in d["note"]
+
+    def test_fix_does_not_take_any_existing_folder_for_the_session_folder(self, fake_env, tmp_path):  # finding 5
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        for f in fake_env["sdir"].glob("local_*.json"):
+            rec = json.loads(f.read_text())
+            rec.pop("cwd")
+            rec["cacheDir"] = str(cache)
+            f.write_text(json.dumps(rec), encoding="utf-8")
+        fix = run_json("app", "compat", "--fix")[1]["data"]["fix"]
+        assert fix["applied"] == [] and any("'cwd'" in m["problem"] for m in fix["needs_a_person"])
+
+    def test_all_unknown_total_is_null(self, fake_env):  # finding 7
+        d = run_json("sessions", "usage", "--total", "--project", "beta")[1]["data"]
+        assert d["sessions"] == 1 and d["sessions_with_known_cost"] == 0
+        assert d["cost_usd"] is None and d["cost_is_complete"] is False and "unknown" in d["note"]
+        none = run_json("sessions", "usage", "--total", "--project", "no-such-folder")[1]["data"]
+        assert none["sessions"] == 0 and none["cost_usd"] is None

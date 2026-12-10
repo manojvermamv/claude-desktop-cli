@@ -259,8 +259,49 @@ class PlatformBackend:
         return self.focused_context().get("role")
 
     def focused_context(self) -> dict:
-        """{"role", "page_url", "page_urls"} of the focused control; empty where the OS cannot tell."""
-        return {"role": None, "page_url": None, "page_urls": []}
+        """{"role", "page_url", "page_urls", "value"} of the focused control; empty where the OS cannot tell."""
+        return {"role": None, "page_url": None, "page_urls": [], "value": None}
+
+    def window_nodes(self, max_nodes: int = 12000, max_depth: int = 80) -> list[dict] | None:
+        """The app window's accessibility tree as a flat list; None where this OS cannot give it."""
+        return None
+
+    def failsafe_tripped(self) -> bool:
+        """True when the input library would abort right now (mouse pointer in a screen corner)."""
+        try:
+            gui = self._pyautogui()
+            return bool(gui.FAILSAFE) and tuple(gui.position()) in gui.FAILSAFE_POINTS
+        except Exception:
+            return False
+
+    def screen_capture_status(self) -> dict:
+        return {"granted": None, "detail": f"not checked on {self.display_name}"}
+
+    def screenshot_window(self, path: Path) -> dict:
+        """Save a picture to `path`. Without a per-window route this is the whole screen."""
+        self.require_app()
+        gui = self._pyautogui()
+        try:
+            gui.screenshot(str(path))
+        except Exception as exc:
+            raise CliError("screenshot_failed", f"Could not take a screenshot on {self.display_name}: {type(exc).__name__}: {exc}",
+                           hint="pip install 'cli-anything-claude-desktop[ui]' (needs Pillow; on Linux also scrot or gnome-screenshot).",
+                           os_name=self.name) from exc
+        return {"scope": "screen", "window_id": None, "window_title": None, "bounds": None, "tool": "pyautogui",
+                "screen_recording_granted": None}
+
+    def permission_holder(self) -> dict:
+        import sys
+        return {"python": sys.executable, "process_chain": [], "likely_holder": None,
+                "note": f"{self.display_name} has no per-program input grant to look up."}
+
+    def request_ui_permission(self) -> dict:
+        return {"requested": False, "granted": self.ui_permission_status().get("granted"),
+                "detail": f"{self.display_name} has no permission prompt to request"}
+
+    def open_permission_settings(self, which: str = "accessibility") -> str:
+        raise CliError("not_supported", f"There is no permission settings pane to open on {self.display_name}.",
+                       os_name=self.name)
 
     def _ui_error(self, exc: Exception) -> CliError:
         """Turn an exception from the input library into a coded error (keeps the JSON envelope)."""
