@@ -1127,7 +1127,9 @@ class TestReport151:
         code, out = run_json("--dry-run", "sessions", "new", "--folder", str(fake_env["proj_a"]))
         assert code == 0 and out["data"]["route"] == "link" and out["data"]["folders"] == [str(fake_env["proj_a"].resolve())]
         url = out["data"]["steps"][0]["url"]
-        assert url.startswith("claude://code/new?folder=") and "%2F" in url and " " not in url
+        from urllib.parse import parse_qs, urlparse
+        assert url.startswith("claude://code/new?folder=") and " " not in url and "/" not in url.split("?", 1)[1]
+        assert parse_qs(urlparse(url).query)["folder"] == [str(fake_env["proj_a"].resolve())]
         assert all(s["do"] not in ("keys", "paste") for s in out["data"]["steps"])  # no key is needed to pick the folder
 
     def test_new_session_by_project_and_preset(self, fake_env):
@@ -1382,11 +1384,19 @@ class TestReport151:
 
 
 # --------------------------------------------------------- compatibility check
+def _no_machine_checks(monkeypatch):
+    """Leave out the checks that look at this machine's real app (not installed on a CI runner)."""
+    from cli_anything.claude_desktop.core import compat
+    for name in ("check_version", "check_bundle", "check_window"):
+        monkeypatch.setattr(compat, name, lambda *a, **k: [])
+
+
 class TestCompat:
     def _run(self, *args):
         return run_json("app", "compat", *args)
 
-    def test_healthy_data_has_no_failures(self, fake_env):
+    def test_healthy_data_has_no_failures(self, fake_env, monkeypatch):
+        _no_machine_checks(monkeypatch)
         code, out = self._run()
         d = out["data"]
         by = {c["check"]: c for c in d["checks"]}
@@ -1471,7 +1481,8 @@ class TestCompatFix:
             rec[new] = rec.pop(old)
             f.write_text(json.dumps(rec), encoding="utf-8")
 
-    def test_fix_maps_a_renamed_transcript_id_back(self, fake_env):
+    def test_fix_maps_a_renamed_transcript_id_back(self, fake_env, monkeypatch):
+        _no_machine_checks(monkeypatch)
         self._rename(fake_env, "cliSessionId", "agentSessionId")
         assert run_json("chat", "read", "-s", S1)[1]["data"]["total"] == 0  # broken: no transcript found
         code, out = run_json("app", "compat", "--fix")
